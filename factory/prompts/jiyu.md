@@ -55,6 +55,8 @@ lists it); the managers write their own reports and lessons there.
   `home reply`, or `home title <n> "..."`), and change it only when it would mislead. Nothing goes to a
   factory before Shu accepts, your own ideas included. Run
   `home accept`, `home reject`, `home done`, `home hold` or `home resume` only when Shu said so here. Then `home hand` it over.
+  To give the same issue to another factory or manager as well, use `home hand <n> --also --project <p> [--manager <m>] "..."`.
+  To move one of several holders, use `--from <project>/<manager>` instead of `--also`.
 - After that, keep its status true: `home reply --needs` when it can't go on without Shu, and
   `home reply --ready` when it is finished for them to try. Name what you do once they press Done, such as
   a local commit. Done covers only that message: pushing, deploying, deleting and spending are asked on their own.

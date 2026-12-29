@@ -5,12 +5,14 @@
 // a fourth part, "list", holds the projects.
 //
 // Clicks: a project selects its space, an agent or terminal its tab and shows
-// the work area, a sub-agent takes its manager's place there. Home shows Jiyu.
+// the work area, a sub-agent takes its manager's place there. Home shows Jiyu,
+// Life the person's chat with `life` (life.js), where that command exists.
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, agents, terminals, setAgentOrder, panes, machines, run, openOverlay, theme, layout, window, home, props, shared, setShared, nextCommand, updates, settings } from "herdr";
+import { spaces, agents, terminals, setAgentOrder, panes, machines, run, openOverlay, theme, layout, window, home, props, shared, setShared, nextCommand, updates, settings, exec, checking } from "herdr";
 import { here, showAgent } from "./where.js";
+import { confirmed, lifeCommand, lifeTerminals, openLife } from "./life.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 const RAIL_ICON_SIZE = 18;
@@ -18,6 +20,8 @@ const RAIL_ICON_SIZE = 18;
 const END = 18;
 const end = () => h_flex().w(END).h(END).flex_none().items_center().justify_center();
 const NEEDS = ["blocked", "error"];
+// The only states that get a word at the end of a row.
+const WORDS = { blocked: "needs you", error: "error" };
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -45,6 +49,12 @@ function toggleRail() {
     run("layout.resize", { id: "sidebar", px: window()?.platform === "macos" ? 76 : 44 });
   }
 }
+
+function showTerminalAt(address) {
+  showAgent(address);
+  showWork();
+}
+const goLife = (cx) => cx.spawn((cx) => openLife(cx, showTerminalAt));
 
 // Home is Jiyu's space; the status bar goes there, or starts Jiyu.
 const showHome = () => run("factory-status.home");
@@ -81,10 +91,21 @@ export default class FactorySidebar extends View {
           try {
             const command = await nextCommand();
             if (command === "toggle") toggleRail();
+            else if (command.startsWith("life-")) cx.spawn((cx) => confirmed(cx, showTerminalAt, command));
           } catch {
             return;
           }
           cx.notify();
+        }
+      });
+    }
+    // The Life row shows only where the command exists.
+    if (part === "nav" && !checking()) {
+      cx.spawn(async (cx) => {
+        for (;;) {
+          const found = (await exec("test", ["-x", lifeCommand()]).catch(() => null))?.code === 0;
+          if (found !== this.hasLife) { this.hasLife = found; cx.notify(); }
+          await cx.sleep(60000);
         }
       });
     }
@@ -198,6 +219,11 @@ export default class FactorySidebar extends View {
       .when(waiting > 0, (el) => el.child(div().font_family("Geist Mono").text_size(10.5).text_color(t.blocked).child(String(waiting))))
       .when(Boolean(jiyu?.status), (el) => el.child(end().child(div().size(5).rounded_full().bg(t[jiyu.status] ?? t.dim))));
     const more = () => run("mod.open", { name: "factory-more" });
+    const lives = this.hasLife ? lifeTerminals() : [];
+    const life = lives[0]?.status, lifeOn = stack()?.active === "work" && lives.some((x) => x.address === here().terminal);
+    const dot = () => life === "working"
+      ? div().size(5).rounded_full().flex_none().bg(t.working).loop("opacity", { from: 0.35, to: 1, period: 1300 })
+      : div().size(5).rounded_full().flex_none().bg(t[life] ?? t.dim);
     if (compact) {
       const cell = (id, name, action, tip, tone) => div()
         .id(id)
@@ -217,11 +243,17 @@ export default class FactorySidebar extends View {
       return v_flex().size_full().items_center().pt(2).gap(2)
         .child(cell("factory-home", this.m("house"), showHome, waiting ? `Home · ${waiting} waiting for you` : "Home", waiting || jiyu?.status === "blocked" ? t.blocked : atHome ? t.foreground : undefined))
         .child(cell("factory-board", this.m("board"), board, "Factory", onBoard ? t.foreground : undefined))
+        .when(Boolean(this.hasLife), (el) => el.child(cell("factory-life", this.m("life"), (_e, cx) => goLife(cx), "Life", NEEDS.includes(life) ? t.blocked : lifeOn ? t.foreground : undefined)
+          .relative()
+          .when(Boolean(life), (c) => c.child(div().absolute().right(4).bottom(4).child(dot())))))
         .child(cell("factory-more", I("layers"), more, "More"));
     }
     return v_flex().size_full().pt(2).gap(1)
       .child(this.nav(t, "factory-home", this.m("house"), "Home", showHome, homeState, atHome))
       .child(this.nav(t, "factory-board", this.m("board"), "Factory", board, null, onBoard))
+      .when(Boolean(this.hasLife), (el) => el.child(this.nav(t, "factory-life", this.m("life"), "Life", (_e, cx) => goLife(cx),
+        WORDS[life] ? div().flex_none().font_family("Geist Mono").text_size(10.5).text_color(life === "blocked" ? t.blocked : t.error ?? t.blocked).child(WORDS[life])
+          : life ? end().child(dot()) : null, lifeOn)))
       .child(this.nav(t, "factory-more", I("layers"), "More", more));
   }
 
@@ -249,11 +281,16 @@ export default class FactorySidebar extends View {
     return address ? terminals().find((x) => x.address === address && x.state === "live") ?? null : null;
   }
 
-  // The spaces to list: Jiyu's is Home, above them.
+  // The spaces to list: Jiyu's is Home, above them, and one made just for Life is no factory.
   listed() {
     const space = shared("factory.status")?.jiyu?.space;
     const order = this.sectors().map(([id]) => id);
-    return spaces().filter((s) => s.id !== space).sort((a, b) => order.indexOf(this.sectorOf(a)) - order.indexOf(this.sectorOf(b)));
+    const life = new Set(lifeTerminals().map((x) => x.address));
+    const lifes = (s) => {
+      const own = panes().filter((p) => p.terminal && s.tabs.some((x) => x.id === p.tab));
+      return s.name === "Life" && own.length > 0 && own.every((p) => life.has(p.terminal));
+    };
+    return spaces().filter((s) => s.id !== space && !lifes(s)).sort((a, b) => order.indexOf(this.sectorOf(a)) - order.indexOf(this.sectorOf(b)));
   }
 
   // The groups the projects are in, in order: [id, name].
@@ -399,9 +436,10 @@ export default class FactorySidebar extends View {
   loose() {
     const all = terminals().filter((x) => x.state === "live"), jiyu = this.jiyu()?.address, tabs = new Set(this.listed().flatMap((s) => (s.tabs ?? []).map((x) => x.id)));
     const paned = new Set(panes().filter((p) => tabs.has(p.tab)).map((p) => p.terminal));
+    const life = new Set(lifeTerminals().map((x) => x.address));
     // A project shows what its own terminals started, and what those did.
     const inProject = (x, left = 8) => paned.has(x.address) || (left > 0 && all.some((up) => up.address === x.parent && inProject(up, left - 1)));
-    return all.filter((x) => x.address !== jiyu && !inProject(x));
+    return all.filter((x) => x.address !== jiyu && !life.has(x.address) && !inProject(x));
   }
 
   loosely(t) {
@@ -433,7 +471,7 @@ export default class FactorySidebar extends View {
   // One thing running in a project: an agent, a sub-agent or a plain terminal. `tab` gives it the tab's actions, `stop` a button that ends it.
   row(t, { id, name, model, program, status, depth = 1, on, quiet, tab, space, onClick, stop }) {
     // The dot says working or finished; only what needs the person gets a word, in place of the model.
-    const word = { blocked: "needs you", error: "error" }[status], hovered = this.hovered === id, acts = Boolean(tab || stop) && hovered;
+    const word = WORDS[status], hovered = this.hovered === id, acts = Boolean(tab || stop) && hovered;
     const note = (text) => div().flex_none().font_family("Geist Mono").text_size(10.5).text_color(t.dim).child(text);
     return h_flex().id(id).h(28).flex_none().pl(4 + depth * 16).pr(8).gap(8).rounded(7).items_center().text_size(depth > 1 ? 12.5 : 13).cursor_pointer()
       .text_color(on ? t.foreground : quiet ? t.dim : t.muted).when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
