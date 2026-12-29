@@ -4,12 +4,23 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused } from "herdr";
+import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window } from "herdr";
 import { here, track, docs, closeDoc, showTerminal, showAgent, leave } from "./where.js";
 import { prButton } from "./lib/remote.js";
 import { ACCENTS, withAccent } from "./lib/accent.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
+
+function plain(text) {
+  const code = [];
+  text = text.replace(/(`+)([\s\S]*?)\1/g, (_all, _ticks, words) => `\0${code.push(words) - 1}\0`)
+    .replace(/^\s{0,3}#{1,6}\s+(.+?)(?:\s+#+\s*)?$/gm, "$1")
+    .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, "")
+    .replace(/!?\[([^\]\n]+)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])/g, "$1").replace(/\s+/g, " ");
+  let before;
+  do { before = text; text = text.replace(/(?<![\w/\\])(\*\*|__|\*|_)(?=\S)(.+?\S|\S)\1(?![\w/\\])/g, "$2"); } while (text !== before);
+  return text.replace(/\0(\d+)\0/g, (_all, n) => code[n]).replace(/\s+/g, " ").trim();
+}
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -62,21 +73,21 @@ export default class FactoryStatus extends View {
     });
   }
 
-  // Home is Jiyu's own space: the terminal with the dashboard beside it. Starts Jiyu if needed.
+  // Home opens Jiyu's chat, with the dashboard beside it. Starts Jiyu if needed.
   openHome() {
     const jiyu = shared("factory.status")?.jiyu?.terminal;
     if (jiyu && terminals().some((x) => x.address === jiyu && x.state === "live")) {
-      const pane = panes().find((p) => p.terminal === jiyu), zoomed = pane && panes().some((p) => p.tab === pane.tab && p.zoomed);
+      const pane = panes().find((p) => p.terminal === jiyu);
       showAgent(jiyu);
-      // An open conversation zooms the dashboard, and the zoom follows the focus. Home shows both.
-      if (zoomed) run("pane.zoom", { pane: pane.pane });
       // The dashboard comes back if someone closed it.
       if (pane && !panes().some((p) => p.tab === pane.tab && p.mod === "factory-home")) {
         run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
         run("pane.focus", { terminal: jiyu });
       }
+      if (pane) setShared("factory.home.chat", { tab: pane.tab });
       return;
     }
+    setShared("factory.home.chat", null);
     if (this.startingJiyu) return;
     this.startingJiyu = true;
     exec(`${home()}/.local/bin/factory`, ["jiyu"], { timeout: 120000 })
@@ -167,10 +178,17 @@ export default class FactoryStatus extends View {
       const next = { models, waits, logos, sectors, sector, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
       if (JSON.stringify(next) !== JSON.stringify(shared("factory.status"))) setShared("factory.status", next);
       const asked = shared("factory.asked") ?? {};
+      const view = shared("factory.home.view"), dashboard = panes().find((p) => p.pane === view?.pane);
+      const showingChat = view?.chat && dashboard?.tab === focused()?.tab && (dashboard?.zoomed || panes().filter((p) => p.tab === dashboard?.tab).length === 1) && window()?.active;
+      for (const answer of page?.chat ?? []) {
+        if (answer.by !== "jiyu" || answer.at <= (asked["chat/jiyu"] ?? 0)) continue;
+        setShared("factory.asked", { ...shared("factory.asked"), "chat/jiyu": answer.at });
+        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: plain(answer.text).slice(0, 200), action: { name: "factory-status.home" } });
+      }
       for (const q of questions) {
         if (asked[q.key] === q.at) continue;
         setShared("factory.asked", { ...shared("factory.asked"), [q.key]: q.at });
-        notify({ title: q.title ?? `${q.who} has a question`, body: q.text.slice(0, 200), level: "warning", action: { name: "factory-status.home" } });
+        notify({ title: plain(q.title ?? `${q.who} has a question`), body: plain(q.text).slice(0, 200), level: "warning", action: { name: "factory-status.home" } });
       }
       cx.notify();
     });
