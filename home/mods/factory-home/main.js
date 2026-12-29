@@ -357,6 +357,7 @@ export default class FactoryHome extends View {
         .when(Boolean(prompt.title), (el) => el.child(div().text_color(t.muted).child(prompt.title)))
         .children(prompt.marks.map((mark) => div().flex_none().px(6).py(1).rounded(5).border_1().border_color(t.blocked).text_size(11).text_color(t.blocked).child(mark)))))
       .child(div().id(`home-command-${id}`).w_full().max_h(260).overflow_y_scroll().px(9).py(7).rounded(6).bg(t.background).font_family("monospace").text_size(11.5).text_color(t.foreground).whitespace_normal().child(prompt.command))
+      .when(prompt.onScreen, (el) => el.child(div().text_size(12).text_color(t.dim).child("Read from its terminal")))
       .when(Boolean(prompt.reason), (el) => el.child(div().w_full().text_size(12).text_color(t.muted).whitespace_normal().child(prompt.reason)))
       .when(prompt.expires, (el) => el.child(div().text_size(12).text_color(t.blocked).child("Denied by itself soon if you don't answer")));
   }

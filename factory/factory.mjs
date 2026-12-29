@@ -1565,15 +1565,24 @@ const MARKS = [
   [/\b(curl|wget)\s/, "Internet"],
   [/\bhc\s+(send|keys)\b/, "Types into a terminal"],
 ];
+// With only the screen to go by: a Bash prompt, every row inside its box, and no sign of rows left out.
+const wholeCommand = (rows, edge, box, shown) => {
+  const title = rows.slice(0, edge).findLastIndex((row, i) => /^\s*─{10,}\s*$/.test(rows[i - 1] ?? "") && row.trim());
+  return shown !== "" && title >= 0 && rows[title].trim() === "Bash command" && !rows.slice(title + 1, edge).some((row) => /^\s*╌{10,}\s*$/.test(row))
+    && box.every((row) => /^\s*│/.test(row)) && !/…\s*\+?\d+\s+(more\s+)?(lines?|chars?|characters?)|ctrl\+\w to (expand|show)/i.test(shown);
+};
 // Null when the whole command isn't known, or its prompt isn't a plain yes or no: then only the terminal will do.
 function promptOf(terminal) {
   const { status, status_ms: since } = hcJson("get", terminal);
-  if (status?.state !== "blocked" || status.kind !== "permission" || !status.msg?.startsWith("approve Bash: ")) return null;
-  const command = status.msg.slice("approve Bash: ".length), rows = must("hc", ["read", terminal]).split("\n");
+  // Herdr names the command, or says only that there is a prompt: then the screen is the one source.
+  const named = status?.msg?.startsWith("approve Bash: ");
+  if (status?.state !== "blocked" || status.kind !== "permission" || !(named || status.msg === "permission prompt")) return null;
+  const rows = must("hc", ["read", terminal]).split("\n");
   const ask = rows.findLastIndex((row) => row.trim() === "Do you want to proceed?"), edges = rows.flatMap((row, i) => (i < ask && /^\s*╌{10,}\s*$/.test(row) ? [i] : [])).slice(-2);
   if (ask < 0 || edges.length < 2) return null;
-  const bare = (text) => text.replace(/\s+/g, ""), shown = rows.slice(edges[0] + 1, edges[1]).map((row) => row.replace(/^\s*│/, "")).join("");
-  if (bare(shown) !== bare(command)) return null; // cut short, or another prompt by now
+  const bare = (text) => text.replace(/\s+/g, ""), box = rows.slice(edges[0] + 1, edges[1]), shown = box.map((row) => row.replace(/^\s*│ ?/, "").trimEnd()).join("\n").trim();
+  const command = named ? status.msg.slice("approve Bash: ".length) : shown;
+  if (named ? bare(shown) !== bare(command) : !wholeCommand(rows, edges[0], box, shown)) return null; // cut short, or another prompt by now
   const options = rows.slice(ask + 1).map((row) => /^\s*❯?\s*(\d)\. (.+?)\s*$/.exec(row)).filter(Boolean);
   const allow = options.find((m) => m[2] === "Yes")?.[1], deny = options.find((m) => /^No\b/.test(m[2]))?.[1];
   if (!allow || !deny) return null;
@@ -1581,7 +1590,7 @@ function promptOf(terminal) {
   // Why it asks, a paragraph each. One may count down to when it blocks by itself: that goes stale, so only the fact is kept.
   const why = rows.slice(edges[1] + 1, ask).map((row) => row.trim()).join("\n").split(/\n{2,}/).map((text) => text.trim()).filter(Boolean);
   const timed = (text) => /automatically\s+block/.test(text), reason = why.flatMap((text) => (timed(text) ? text.split(/\n(?=Claude Code will)/).filter((x) => !timed(x)) : [text])).join("\n");
-  return { key: createHash("sha256").update(JSON.stringify([since, command, title])).digest("hex"), command, reason, expires: why.some(timed), title: title === "Bash command" ? "" : title, marks: MARKS.filter(([is]) => is.test(command)).map(([, mark]) => mark), allow, deny };
+  return { key: createHash("sha256").update(JSON.stringify([since, command, title])).digest("hex"), command, onScreen: !named, reason, expires: why.some(timed), title: title === "Bash command" ? "" : title, marks: MARKS.filter(([is]) => is.test(command)).map(([, mark]) => mark), allow, deny };
 }
 commands.approval = ({ positionals: [terminal] }) => say(JSON.stringify(promptOf(terminal)));
 // Looks right before it presses. What stays: a prompt that changes in the milliseconds between, as hc can't press "only if".
