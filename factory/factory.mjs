@@ -96,7 +96,10 @@ function withLock(project, fn, name = "lock") {
 }
 const mutate = (project, fn) => withLock(project, () => {
   const state = load(project);
+  // A metadata edit or a resumed agent does not restart the task's state clock.
+  const statuses = new Map(state.tasks.map((t) => [t.id, t.status]));
   const result = fn(state);
+  for (const task of state.tasks) if (statuses.get(task.id) !== task.status) task.since = Date.now();
   state.updated = Date.now();
   save(state);
   return result;
@@ -262,7 +265,7 @@ function launch(project, id, field, role, promptName, nextStatus, extra = {}, re
     const outcome = settle(terminal, at.repo);
     mutate(project, (s) => {
       const t = taskOf(s, id);
-      Object.assign(t, { launching: false, status: nextStatus, [field]: terminal, sessions: { ...t.sessions, [field]: { terminal, ...session } }, since: Date.now() });
+      Object.assign(t, { launching: false, status: nextStatus, usageLimit: null, [field]: terminal, sessions: { ...t.sessions, [field]: { terminal, model: role.model, ...session } } });
     });
     return { terminal, outcome };
   } catch (e) {
@@ -538,7 +541,8 @@ function resume(project, id, cut, values) {
   if (sent.code !== 0) refuse(`${sent.err || sent.out}\nLook: hc read ${task.terminal} --lines 60. To start a new worker on its files: ${SELF} stop ${id}, then ${SELF} start ${id}`);
   mutate(project, (s) => {
     const t = taskOf(s, id);
-    t.sessions.terminal.told = t.since = Date.now();
+    t.sessions.terminal.told = Date.now();
+    t.usageLimit = null;
   });
   say(`Told ${id}'s worker to continue in ${task.terminal}.`);
 }
@@ -843,7 +847,7 @@ commands.upload = (args) => {
     git(repo, "-c", "push.followTags=false", "-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no", url, `${commit}:${ref}`);
     if (remoteHead() !== commit) refuse("Remote verification failed; upload was not recorded.");
     mutate(project, (s) => { s.uploads.repositories[repo].branches[branch] = commit; taskOf(s, task.id).uploaded = branch; });
-    finishTask(project, task.id, `uploaded to ${branch}`);
+    finishTask(project, task.id, `uploaded to ${branch}`, "uploaded");
     say(`Uploaded ${task.id} to ${branch} (${commit}).`);
   }, "merge.lock");
 };
@@ -932,6 +936,7 @@ commands.move = ({ values, positionals: [from, to] }) => {
     save({ ...now, project: to, repo, main, updated: Date.now(), manager: moved(now.manager), managers: (now.managers ?? []).map(moved) });
     fs.rmSync(stateDir(from), { recursive: true });
   });
+  changeHome((home) => { for (const issue of home.issues) if (issue.project === from) issue.project = to; });
   say(`Moved ${from} into ${repo}. ${source} is untouched; delete it when you no longer want it.`);
   if (!values["no-open"]) commands.open({ values, positionals: [to] });
 };
@@ -1129,18 +1134,31 @@ const complete = (home, issue, summary, inbox = null) => {
   leave(home, issue);
 };
 const isHeld = (project, id) => Boolean(load(project).handed?.some((x) => String(x.issue) === String(id)));
-// Tells the manager who has an issue. Returns what Jiyu should know about it.
+// The handed records are the authority, including when more than one manager has an issue.
+const holdersOf = (id) => projects().flatMap((project) => {
+  const state = load(project);
+  return (state.handed ?? []).filter((x) => String(x.issue) === String(id)).map((entry) => ({ state, entry }));
+});
 function tellHolder(issue, text, state, entry, terminal) {
+  if (!entry) return holdersOf(issue.id).map((h) => tellHolder(issue, text, h.state, h.entry)).join("");
+  const who = `${state.project}/${entry.manager ?? LEAD}`;
   try {
-    state ??= load(issue.project);
-    entry ??= state.handed?.find((x) => String(x.issue) === String(issue.id));
-    if (!entry) return "";
     terminal ??= managerRef(state, entry.manager ?? LEAD).terminal;
-    const sent = exec("hc", ["send", terminal, `${NEWS} ${text}`], { timeout: 20000 }).code === 0;
-    return sent ? `\n${issue.project}'s manager has been told.` : `\n${issue.project}'s manager could NOT be told. Tell them: ${text}`;
+    const sent = terminal && exec("hc", ["send", terminal, `${NEWS} ${text}`], { timeout: 20000 }).code === 0;
+    return sent ? `\n${who} has been told.` : `\n${who} could NOT be told. Tell them: ${text}`;
   } catch {
-    return `\n${issue.project}'s manager could NOT be told. Tell them: ${text}`;
+    return `\n${who} could NOT be told. Tell them: ${text}`;
   }
+}
+function updateHolders(id, fn) {
+  for (const project of projects()) if (isHeld(project, id)) mutate(project, (s) => {
+    for (const entry of s.handed.filter((x) => String(x.issue) === String(id))) fn(entry);
+  });
+}
+const stillRunning = (task, id) => String(task.issue) === String(id) && !task.archived && !["done", "stopped"].includes(task.status);
+function expectFinished(id, states, manager) {
+  const running = states.flatMap((s) => s.tasks.filter((t) => stillRunning(t, id) && (manager === undefined || ownerOf(t) === manager)).map((t) => `${s.project}/${t.id} (${t.status})`));
+  if (running.length) refuse(`Issue ${id} still has running tasks: ${running.join(", ")}. Finish them, or archive work that is no longer needed: ${SELF} archive <task> --project <project>. Stop a live agent first: ${SELF} stop <task> --project <project>.`);
 }
 // Second thoughts about an accepted issue: its factory stops until the person resumes it.
 function holdIssue(id, hold) {
@@ -1154,7 +1172,7 @@ function holdIssue(id, hold) {
   });
   let told = "";
   if (issue.status === "handed") {
-    mutate(issue.project, (s) => { const at = s.handed?.find((x) => x.issue === issue.id); if (at) at.hold = hold; });
+    updateHolders(id, (entry) => { entry.hold = hold; });
     told = tellHolder(issue, hold ? `The person put issue ${id} on hold (${nameOf(issue)}). Start nothing new for it and merge or publish nothing from it. Stop work in progress at a safe point and keep its files.`
       : `The person resumed issue ${id} (${nameOf(issue)}). Go on with it when it fits.`);
   }
@@ -1178,7 +1196,7 @@ function doneIssue(id, seen) {
   });
   let told = "";
   if (handed) {
-    mutate(issue.project, (s) => { const at = s.handed?.find((x) => x.issue === issue.id); if (at) at.done = true; });
+    updateHolders(id, (entry) => { entry.done = true; });
     told = tellHolder(issue, `The person is done with issue ${id} (${nameOf(issue)}). Stop work on it at a safe point and keep its files. Start and merge nothing more for it, except what Jiyu asks. Tell Jiyu what is left out.`);
   }
   if (hasMail()) deliverLater(issue.urgent);
@@ -1198,7 +1216,7 @@ function rejectIssue(id) {
   let told = "";
   if (issue.status === "handed") {
     told = tellHolder(issue, `The person rejected issue ${id} (${nameOf(issue)}). Drop it: start and merge nothing more for it. Tell Jiyu what was already merged; undo or delete nothing without asking.`);
-    mutate(issue.project, (s) => { s.handed = (s.handed ?? []).filter((x) => x.issue !== issue.id); });
+    for (const project of projects()) if (isHeld(project, id)) mutate(project, (s) => { s.handed = s.handed.filter((x) => String(x.issue) !== String(id)); });
   }
   if (!isJiyu()) tellJiyu(`The person rejected issue ${id}: ${issue.text}${told}`);
   say(`Issue ${id} is rejected.${told}`);
@@ -1289,6 +1307,7 @@ const HOME = {
     const issue = issueOf(home, id, "waiting", "handed", "yours", "complete");
     if (issue.summary) refuse(`Issue ${id} is complete already.`);
     expectRead(issue);
+    expectFinished(id, projects().map(load));
     complete(home, issue, short(words.join(" "), 600, "A summary"));
   },
   // The person puts away what is complete.
@@ -1333,7 +1352,10 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
   if (!Object.hasOwn(HOME, what)) refuse(`No "home ${what}". There is: ${Object.keys(HOME).join(", ")}, hand, hold, resume, reject, done.`);
   const result = changeHome((home) => HOME[what](home, words, values));
   if (what === "archive") dropImages();
-  if (what === "complete") for (const name of projects()) if (isHeld(name, words[0])) mutate(name, (s) => { s.handed = s.handed.filter((x) => String(x.issue) !== words[0]); });
+  if (what === "complete") {
+    say(tellHolder({ id: words[0] }, `Issue ${words[0]} is complete. Start and merge nothing more for it.`).trim());
+    for (const name of projects()) if (isHeld(name, words[0])) mutate(name, (s) => { s.handed = s.handed.filter((x) => String(x.issue) !== words[0]); });
+  }
   if (result?.ring && hasMail()) deliverLater(result.now);
   say(typeof result === "string" ? result : result?.say ?? "Home updated.");
 };
@@ -1342,55 +1364,40 @@ function finishHandOver(project, boss, told = "") {
   say(`${project} has it. Its manager starts it when it fits the work in hand.${told}`);
   if (RESTING.has(wordOf(liveTerminals().get(boss.terminal)))) must("hc", ["send", boss.terminal, `${NEWS} there is new work the person approved. Run: ${SELF} status`]);
 }
-function handOver([id, ...words], { project, manager }) {
-  if (!project) refuse("Pass --project.");
+function handOver([id, ...words], { project, manager, also, from }) {
+  if (!project) refuse("Pass --project <project> [--manager <manager>].");
   const text = short(words.join(" "), 4000, "What to hand over"), boss = managerRef(load(project), manager);
-  const nextManager = manager ?? LEAD, at = Date.now();
-  let oldHolder = null;
+  const nextManager = manager ?? LEAD;
+  let oldHolder;
   changeHome((home) => {
     const issue = issueOf(home, id, "waiting", "handed");
     if (issue.hold) refuse(`Issue ${id} is on hold until the person resumes it.`);
     expectRead(issue);
-    if (issue.status === "handed") {
-      const oldProject = issue.project;
-      const oldState = oldProject && fs.existsSync(stateFile(oldProject)) ? load(oldProject) : null;
-      const oldEntry = oldState?.handed?.find((x) => String(x.issue) === String(id)) ?? null;
-      if (oldProject === project && (oldState?.handed ?? []).some((x) => String(x.issue) === String(id) && (x.manager ?? LEAD) === nextManager)) {
-        refuse(`Issue ${id} is already with ${project}'s ${titleOf(boss)}. Use ${SELF} tell --project ${project} to pass something on.`);
-      }
-      const oldIssue = { ...issue };
-      if (oldEntry) {
-        const message = `Issue ${id} (${nameOf(issue)}) went to ${project}. Stop work on it at a safe point, keep its files, start and merge nothing more for it, and tell Jiyu what is left out.`;
-        let terminal;
-        try { terminal = managerRef(oldState, oldEntry.manager ?? LEAD).terminal; } catch {}
-        oldHolder = { issue: oldIssue, project: oldProject, state: oldState, entry: oldEntry, terminal, message };
-      }
-      const nextEntry = { issue: Number(id), text, manager: nextManager, at };
-      mutate(project, (state) => {
-        const handed = state.handed ??= [];
-        if (oldProject === project && oldEntry) {
-          const index = handed.findIndex((entry) => String(entry.issue) === String(id) && entry.at === oldEntry.at && (entry.manager ?? LEAD) === (oldEntry.manager ?? LEAD));
-          if (index >= 0) handed.splice(index, 1, nextEntry);
-          else handed.push(nextEntry);
-        } else handed.push(nextEntry);
-      });
-      leave(home, issue);
-      Object.assign(issue, { project });
-      happened(issue, "handed", "jiyu");
-      return;
-    }
-    const nextEntry = { issue: Number(id), text, manager: nextManager, at };
-    mutate(project, (state) => { (state.handed ??= []).push(nextEntry); });
+    const holders = holdersOf(id);
+    if (holders.some((h) => h.state.project === project && (h.entry.manager ?? LEAD) === nextManager))
+      refuse(`Issue ${id} is already with ${project}/${nextManager}. Use: ${SELF} tell --project ${project} --manager ${nextManager} "..."`);
+    if (also && from) refuse("Use --also to keep every holder, or --from <project>/<manager> to move one; not both.");
+    if (!also && holders.length) {
+      if (!from && holders.length > 1) refuse(`Issue ${id} has several holders: ${holders.map((h) => `${h.state.project}/${h.entry.manager ?? LEAD}`).join(", ")}. Run: ${SELF} home hand ${id} --from <project>/<manager> --project ${project} "...". To keep them all: ${SELF} home hand ${id} --also --project ${project} "..."`);
+      const matches = from ? holders.filter((h) => from === h.state.project || from === `${h.state.project}/${h.entry.manager ?? LEAD}`) : holders;
+      if (matches.length !== 1) refuse(`Choose one holder with --from <project>/<manager>: ${holders.map((h) => `${h.state.project}/${h.entry.manager ?? LEAD}`).join(", ")}.`);
+      oldHolder = matches[0];
+    } else if (from) refuse(`Issue ${id} has no holder to move. Run: ${SELF} home hand ${id} --project ${project} "..."`);
+    mutate(project, (s) => {
+      if (oldHolder?.state.project === project) s.handed = s.handed.filter((x) => x.issue !== oldHolder.entry.issue || (x.manager ?? LEAD) !== (oldHolder.entry.manager ?? LEAD));
+      (s.handed ??= []).push({ issue: Number(id), text, manager: nextManager, at: Date.now() });
+    });
+    if (oldHolder && oldHolder.state.project !== project) mutate(oldHolder.state.project, (s) => {
+      s.handed = s.handed.filter((x) => String(x.issue) !== String(id) || (x.manager ?? LEAD) !== (oldHolder.entry.manager ?? LEAD));
+    });
     leave(home, issue);
-    Object.assign(issue, { status: "handed", project });
+    // Keep the first project's display field for the existing Home mods.
+    if (!holders.length || (oldHolder?.state.project === issue.project && !holdersOf(id).some((h) => h.state.project === issue.project))) issue.project = holdersOf(id)[0]?.state.project ?? project;
+    issue.status = "handed";
     happened(issue, "handed", "jiyu");
   });
-  const told = oldHolder ? tellHolder(oldHolder.issue, oldHolder.message, oldHolder.state, oldHolder.entry, oldHolder.terminal) : "";
-  if (oldHolder && oldHolder.project !== project) mutate(oldHolder.project, (state) => {
-    const { entry } = oldHolder;
-    const index = state.handed?.findIndex((x) => String(x.issue) === String(id) && x.at === entry.at && (x.manager ?? LEAD) === (entry.manager ?? LEAD)) ?? -1;
-    if (index >= 0) state.handed.splice(index, 1);
-  });
+  const issue = loadHome().issues.find((x) => String(x.id) === String(id));
+  const told = oldHolder ? tellHolder(issue, `Issue ${id} (${nameOf(issue)}) went to ${project}/${nextManager}. Stop work at a safe point, keep its files, start and merge nothing more for it, and tell Jiyu what is left out.`, oldHolder.state, oldHolder.entry) : "";
   finishHandOver(project, boss, told);
 }
 
@@ -1399,25 +1406,33 @@ function handOver([id, ...words], { project, manager }) {
 const KINDS = { win: "Win", setback: "Setback", blocker: "Blocker" };
 commands.report = ({ values, positionals: [kind, ...words] }) => {
   if (!Object.hasOwn(KINDS, kind ?? "")) refuse(`Report what? ${Object.keys(KINDS).join(", ")}.`);
-  if (values.issue && kind !== "win") refuse("--issue completes an issue, so it goes with a win.");
-  const project = currentProject(values.project), text = short(words.join(" "), 400, "A report"), next = values.next ? short(values.next, 200, "Next") : null;
-  const id = chosenManager(load(project), values);
-  if (values.issue) changeHome((home) => {
-    // It may have been completed or archived on Home while the project still holds it. Only the report is left then.
-    const closed = load(project).handed?.some((x) => String(x.issue) === values.issue)
-      && home.issues.find((x) => String(x.id) === values.issue && ["complete", "archived"].includes(x.status));
-    const issue = closed || issueOf(home, values.issue, "handed");
-    if (issue.project !== project) refuse(`Issue ${values.issue} is ${issue.project}'s.`);
-    if (!closed) complete(home, issue, text);
+  const project = currentProject(values.project), state = load(project), text = short(words.join(" "), 400, "A report"), next = values.next ? short(values.next, 200, "Next") : null;
+  const id = chosenManager(state, values), issueId = messageIssue(state, values);
+  if (issueId && kind !== "win") refuse("--issue and --task complete a holder's work, so use: factory report win \"...\" --task <task> (or --issue <n>).");
+  let shared = false;
+  if (issueId) changeHome((home) => {
+    const holders = holdersOf(issueId);
+    const own = holders.find((h) => h.state.project === project && (h.entry.manager ?? LEAD) === id);
+    if (!own) refuse(`Issue ${issueId} isn't with ${project}/${id}. Run: ${SELF} report win "..." --issue <held issue>.`);
+    const closed = home.issues.find((x) => String(x.id) === issueId && ["complete", "archived"].includes(x.status));
+    const issue = closed || issueOf(home, issueId, "handed");
+    expectFinished(issueId, [state], id);
+    if (issue.hold) refuse(`Issue ${issueId} is on hold until the person resumes it.`);
+    shared = holders.length > 1;
+    if (!closed && !shared) complete(home, issue, text);
   });
   const who = mutate(project, (s) => {
-    s.reports = [...(s.reports ?? []), { at: Date.now(), manager: id, kind, text, next }].slice(-100);
-    if (values.issue) s.handed = (s.handed ?? []).filter((x) => String(x.issue) !== values.issue);
+    s.reports = [...(s.reports ?? []), { at: Date.now(), manager: id, kind, text, next, ...(issueId ? { issue: Number(issueId) } : {}) }].slice(-100);
+    if (issueId) {
+      if (shared) s.handed.find((x) => String(x.issue) === issueId && (x.manager ?? LEAD) === id).won = Date.now();
+      else s.handed = (s.handed ?? []).filter((x) => String(x.issue) !== issueId || (x.manager ?? LEAD) !== id);
+    }
     return titleOf(managerRef(s, id));
   });
-  tellJiyu(`${KINDS[kind]} from ${project}'s ${who}: ${text}${next ? `\nNext: ${next}` : ""}${values.issue ? `\nCompletes issue ${values.issue}.` : ""}`, kind === "blocker");
-  say(`Reported.${kind === "blocker" ? ` If you need an answer to go on, also run: ${SELF} ask` : ""}`);
+  tellJiyu(`${KINDS[kind]} from ${project}'s ${who}: ${text}${next ? `\nNext: ${next}` : ""}${issueId ? `\n${shared ? "Finishes this holder's part of" : "Completes"} issue ${issueId}.${shared ? ` Jiyu completes it: ${SELF} home complete ${issueId} "<summary>"` : ""}` : ""}`, kind === "blocker");
+  say(`Reported.${shared ? ` Your part is finished; Jiyu completes issue ${issueId}.` : ""}${kind === "blocker" ? ` If you need an answer to go on, also run: ${SELF} ask` : ""}`);
 };
+
 const hasAgent = (t) => ["claude-code", "claude", "codex", "pi", "opencode", "opencode2"].includes(t?.status?.app ?? t?.agent ?? path.basename(t?.argv?.[0] ?? ""));
 function identities(live = liveTerminals()) {
   const all = [{ name: "person", role: "owner", above: null, project: null, model: null, terminal: null, state: "working" }];
@@ -1596,7 +1611,9 @@ commands.heard = ({ positionals: [terminal] }) => {
 commands.take = ({ values, positionals: [id] }) => {
   const project = currentProject(values.project);
   const again = mutate(project, (s) => {
-    const at = s.handed?.find((x) => String(x.issue) === id) ?? refuse(`No work "${id ?? ""}" from Jiyu.`), again = Boolean(at.taken);
+    const me = chosenManager(s, values);
+    const at = s.handed?.find((x) => String(x.issue) === id && (x.manager ?? LEAD) === me) ?? refuse(`No work "${id ?? ""}" from Jiyu.`), again = Boolean(at.taken);
+    if (at.won) refuse(`Your part of issue ${id} is finished. Jiyu completes it: ${SELF} home complete ${id} "<summary>"`);
     if (at.done) refuse(`The person is done with issue ${id}. Do only what Jiyu asks for it.`);
     if (at.hold) refuse(`Issue ${id} is on hold until the person resumes it.`);
     at.taken ??= Date.now();
@@ -1667,7 +1684,7 @@ commands.performance = ({ values }) => {
 };
 // What a manager still owes: shown in its status, so it comes up in the course of the work.
 function owed(state, me) {
-  const lines = (state.handed ?? []).filter((x) => x.manager === me).map((x) => (x.done ? `The person is done with issue ${x.issue}. Start and merge nothing for it, except what Jiyu asks.` : x.hold ? `On hold by the person: issue ${x.issue}. Start and merge nothing for it until they resume it.` : x.taken ? `From Jiyu, in hand: ${x.issue}. When it works: ${SELF} report win "..." --issue ${x.issue}`
+  const lines = (state.handed ?? []).filter((x) => (x.manager ?? LEAD) === me).map((x) => (x.won ? `Your part of issue ${x.issue} is finished; Jiyu completes it.` : x.done ? `The person is done with issue ${x.issue}. Start and merge nothing for it, except what Jiyu asks.` : x.hold ? `On hold by the person: issue ${x.issue}. Start and merge nothing for it until they resume it.` : x.taken ? `From Jiyu, in hand: ${x.issue}. When it works: ${SELF} report win "..." --issue ${x.issue}`
     : `New from Jiyu, approved by the person. Start it when it fits the work in hand, then run: ${SELF} take ${x.issue}\n  ${x.text.replace(/\n/g, "\n  ")}`));
   const since = (at) => state.tasks.filter((t) => t.status === "done" && t.since > at && ownerOf(t) === me).length;
   const last = (list) => list?.at(-1)?.at ?? 0;
@@ -1818,27 +1835,92 @@ function checkAfter(state, id, after) {
   after.forEach(visit);
 }
 
+function taskLink(state, values, named = [], editing = false) {
+  const issue = values.issue, noIssue = values["no-issue"];
+  const form = `--issue <n> or --no-issue "<why>"`;
+  if (issue !== undefined && noIssue !== undefined) refuse(`Choose exactly one: ${form}.`);
+  if (noIssue !== undefined) {
+    if (!noIssue.trim()) refuse(`Give the upkeep reason: --no-issue "<why>".`);
+    return { noIssue: short(noIssue, 1000, "An upkeep reason") };
+  }
+  if (issue !== undefined) {
+    if (!/^[1-9]\d*$/.test(issue) || !Number.isSafeInteger(Number(issue))) refuse(`Use a positive issue number: --issue <n>, or --no-issue "<why>".`);
+    if (editing) {
+      if (!loadHome().issues.some((x) => String(x.id) === issue)) refuse(`No issue ${issue}. Use ${form}.`);
+    } else if (!state.handed?.some((x) => String(x.issue) === issue && !x.hold && !x.done && !x.won)) {
+      refuse(`Issue ${issue} isn't active in ${state.project}'s handed work. Use ${form}.`);
+    }
+    return { issue: Number(issue) };
+  }
+  if (named.length) {
+    const tasks = named.map((id) => taskOf(state, id));
+    if (tasks[0].issue !== undefined && tasks.every((t) => t.issue === tasks[0].issue)) return { issue: tasks[0].issue };
+  }
+  const home = loadHome();
+  const issues = [...new Set((state.handed ?? []).map((x) => x.issue))].map((id) => {
+    const issue = home.issues.find((x) => String(x.id) === String(id));
+    return `  ${id}: ${issue ? nameOf(issue) : "(no issue title)"}`;
+  });
+  refuse(`Every task needs an issue. Run: ${SELF} add <task> --issue <n> --title "..." --role <role> --spec "...", or ${SELF} add <task> --no-issue "<why>" --title "..." --role <role> --spec "...".\n${state.project}'s issues:\n${issues.join("\n") || "  none"}${named.length ? "\nThe named tasks have different issues or no issue; choose explicitly." : ""}`);
+}
+function messageIssue(state, values) {
+  let issue = values.issue;
+  if (values.task !== undefined) {
+    const task = taskOf(state, values.task);
+    if (task.issue === undefined) refuse(`${task.id} has no issue. Set it: ${SELF} edit ${task.id} --issue <n>, or use --issue <n> instead of --task.`);
+    if (issue !== undefined && String(task.issue) !== issue) refuse(`${task.id} belongs to issue ${task.issue}, not ${issue}. Use --task ${task.id} or --issue ${task.issue}.`);
+    issue = String(task.issue);
+  }
+  return issue;
+}
+function archiveTasks(state, chosen, replacing) {
+  const live = liveTerminals(), names = new Set(chosen.map((t) => t.id)), resting = [];
+  for (const task of chosen) {
+    if (task.launching || (agentOf(task) && live.has(agentOf(task)))) refuse(`An agent is on ${task.id}. Run: ${SELF} stop ${task.id}`);
+    if (task.status === "done" || replacing) continue;
+    const needed = state.tasks.filter((t) => !t.archived && t.status !== "done" && !names.has(t.id) && t.after.includes(task.id)).map((t) => t.id);
+    if (needed.length) refuse(`${needed.join(", ")} still waits for ${task.id}. Archive that too, or change it: ${SELF} edit ${needed[0]} --no-after`);
+  }
+  for (const task of chosen) {
+    resting.push(task.terminal, task.reviewer);
+    Object.assign(task, { archived: task.archived ?? Date.now(), terminal: null, reviewer: null, status: { working: "stopped", review: "submitted" }[task.status] ?? task.status });
+  }
+  return resting;
+}
+
 commands.add = ({ values, positionals: [id] }) => {
   const project = currentProject(values.project);
   if (!/^[a-z0-9][a-z0-9-]{0,11}$/.test(id ?? "")) refuse("Task id: 1-12 of a-z 0-9 -.");
   const { title, role } = values;
   if (!title || !role) refuse("Pass --title and --role.");
   const runner = {};
-  setRunner(runner, values);
+  const resolved = setRunner(runner, values);
+  runner.model = resolved.model;
   const spec = values["spec-file"] ? fs.readFileSync(values["spec-file"], "utf8") : values.spec ?? refuse("Pass --spec or --spec-file.");
+  let inherited, resting = [];
   mutate(project, (s) => {
     if (s.tasks.some((t) => t.id === id)) refuse(`Task "${id}" exists.`);
     const after = values.after ?? [];
-    checkAfter(s, id, after);
+    const replaced = (values.replaces ?? []).map((id) => taskOf(s, id));
+    if (replaced.some((t) => t.archived)) refuse(`A replacement needs an unarchived task. Use: ${SELF} unarchive <task>`);
+    const link = taskLink(s, values, [...after, ...(values.replaces ?? [])]);
+    if (values.issue === undefined && values["no-issue"] === undefined) inherited = link.issue;
     const owner = chosenManager(s, values);
     if (owner !== LEAD) { runner.manager = owner; delete managerRef(s, owner).summary; }
     if (values.repo) { homeOf(s, values.repo); runner.repo = values.repo; }
     if (s.uploads) checkBranch(s.uploads, homeOf(s, values.repo).repo, runner.branch = values.branch);
     else if (values.branch !== undefined) refuse("--branch needs uploads on: factory uploads.");
-    s.tasks.push({ id, title, ...runner, spec, after, status: "queued", rounds: 0, terminal: null, reviewer: null, reviewed: null, notes: null, since: Date.now() });
+    if (replaced.length) resting = archiveTasks(s, replaced, true);
+    const task = { id, title, ...runner, ...link, spec, after, status: "queued", rounds: 0, terminal: null, reviewer: null, reviewed: null, notes: null };
+    s.tasks.push(task);
+    const names = new Set(replaced.map((t) => t.id));
+    if (replaced.length) for (const t of s.tasks) if (!names.has(t.id) && t.after.some((dep) => names.has(dep)))
+      t.after = [...new Set(t.after.map((dep) => names.has(dep) ? id : dep))];
+    checkAfter(s, id, task.after);
     s.status = "active";
   });
-  say(`Queued ${id}.`);
+  resting.forEach(kill);
+  say(`Queued ${id}.${inherited !== undefined ? ` Carried on issue ${inherited} from ${[...(values.after ?? []), ...(values.replaces ?? [])].join(", ")}.` : ""}`);
 };
 
 commands.start = ({ values, positionals: [id], rework }) => {
@@ -1873,6 +1955,7 @@ commands.start = ({ values, positionals: [id], rework }) => {
   mutate(project, (s) => {
     const t = taskOf(s, id), last = t.runs?.at(-1);
     setRunner(t, runner);
+    t.model = role.model;
     // Who has worked on the task, by the model's real name: the role's default can change later.
     if (last?.role !== t.role || last.model !== role.model || last.effort !== role.effort) {
       if (cut && last) last.cut = true;
@@ -1906,13 +1989,13 @@ commands.submit = ({ values, positionals: [id] }) => {
   fs.writeFileSync(path.join(stateDir(project), `${id}.report.md`), report);
   const ahead = Number(git(dir, "rev-list", "--count", `${task.base ?? homeOf(state, task.repo).main}..HEAD`));
   if (!ahead) {
-    finishTask(project, id, "No file changes.");
+    finishTask(project, id, "No file changes.", "no-changes");
     return say(`${id} is done with no file changes. Its report:\n\n${report}`);
   }
   mutate(project, (s) => {
     const t = taskOf(s, id);
     Object.assign(t, { status: "submitted", reviewed: null, notes: null });
-    if (cut) delete t.sessions.terminal; // that cut-off is dealt with
+    if (cut) { t.usageLimit = cut; delete t.sessions.terminal; } // that cut-off is dealt with
   });
   say(`Committed ${git(dir, "rev-parse", "--short", "HEAD")}. Report:\n\n${report}\n`);
   commands.review({ values, positionals: [id] });
@@ -1958,7 +2041,7 @@ commands.rework = ({ values, positionals: [id, ...words] }) => {
   const text = `Changes needed on ${id}:\n${message}\n\nFix them, rewrite ${REPORT}, then: hc send ${managerRef(state, task.manager).terminal} "${id} ready"`;
   if (staying) {
     must("hc", ["send", task.terminal, text]);
-    mutate(project, (s) => Object.assign(taskOf(s, id), { status: "working", reviewer: null, reviewed: null, since: Date.now() }));
+    mutate(project, (s) => Object.assign(taskOf(s, id), { status: "working", reviewer: null, reviewed: null }));
     return say(`Sent to ${task.terminal}.`);
   }
   mutate(project, (s) => { const t = taskOf(s, id); t.status = "stopped"; t.reviewer = null; t.reviewed = null; t.spec += `\n\n## Changes needed\n${message}`; });
@@ -1985,12 +2068,12 @@ commands.sync = ({ values, positionals: [id] }) => {
     + (task.base ? `\nTask base: ${main}. Read with git diff ${main}...HEAD.` : "")] });
 };
 
-function finishTask(project, id, notes) {
+function finishTask(project, id, notes, ended = "merged") {
   const state = load(project), task = taskOf(state, id);
   kill(task.terminal);
   kill(task.reviewer);
   const removed = exec("git", ["-C", homeOf(state, task.repo).repo, "worktree", "remove", worktree(project, id)]);
-  mutate(project, (s) => Object.assign(taskOf(s, id), { status: "done", terminal: null, reviewer: null, notes: notes ?? task.notes, since: Date.now() }));
+  mutate(project, (s) => Object.assign(taskOf(s, id), { status: "done", ended, terminal: null, reviewer: null, notes: notes ?? task.notes }));
   if (removed.code !== 0) say(`Kept the worktree: ${removed.err}`);
 }
 
@@ -2076,10 +2159,11 @@ commands.stop = ({ values, positionals: ids }) => {
   const chosen = values.all ? state.tasks.filter((t) => (t.terminal || t.reviewer) && (!me || ownerOf(t) === me)).map((t) => t.id) : ids;
   if (!chosen.length && !values.all) refuse("Which task?");
   for (const id of chosen) {
-    const task = taskOf(state, id);
+    const task = taskOf(state, id), cut = cutOff(project, task, slotOf(task));
     kill(task.terminal);
     kill(task.reviewer);
     mutate(project, (s) => { const t = taskOf(s, id);
+      if (cut) t.usageLimit = cut;
       Object.assign(t, { terminal: null, reviewer: null, launching: false, status: { working: "stopped", review: "submitted" }[t.status] ?? t.status }); });
   }
   say(`Stopped ${chosen.length}.`);
@@ -2092,10 +2176,18 @@ commands.edit = ({ values, positionals: [id] }) => {
   const spec = values["spec-file"] ? fs.readFileSync(values["spec-file"], "utf8") : values.spec;
   const after = values["no-after"] ? [] : values.after;
   const runner = [values.role, values.model, values.effort].some((v) => v !== undefined);
-  if (!runner && [values.title, spec, after, values.manager, values.branch].every((v) => v === undefined)) refuse("Change what? --title, --role, --model, --effort, --spec, --spec-file, --after, --no-after, --manager or --branch.");
+  const linking = values.issue !== undefined || values["no-issue"] !== undefined;
+  const linkOnly = linking && !runner && [values.title, spec, after, values.manager, values.branch].every((v) => v === undefined);
+  if (!linking && !runner && [values.title, spec, after, values.manager, values.branch].every((v) => v === undefined)) refuse("Change what? --title, --role, --model, --effort, --spec, --spec-file, --after, --no-after, --manager, --branch, --issue <n> or --no-issue \"<why>\".");
   if ([values.title, spec].some((v) => v !== undefined && !v.trim())) refuse("A title or spec can't be empty.");
   const { task, retired } = mutate(project, (s) => {
     const task = taskOf(s, id);
+    if (linking) {
+      const link = taskLink(s, values, [], true);
+      delete task.issue; delete task.noIssue;
+      Object.assign(task, link);
+    }
+    if (linkOnly) return { task, retired: null };
     expectStatus(task, "queued", "stopped", "working", "submitted", "review", "changes", "approved");
     if (task.launching) refuse(`${id} is starting. Try again in a minute.`);
     if (agentOf(task) && liveTerminals().has(agentOf(task))) refuse(`An agent is on ${id}. Run: ${SELF} stop ${id}, then edit and start it again. Its files stay.`);
@@ -2115,7 +2207,7 @@ commands.edit = ({ values, positionals: [id] }) => {
       delete managerRef(s, values.manager).summary;
       if (values.manager === LEAD) delete task.manager; else task.manager = values.manager;
     }
-    if (runner) setRunner(task, values);
+    if (runner) task.model = setRunner(task, values).model;
     let retired = null;
     if (runner || moved || spec !== undefined) { // a resting worker would report to its old manager
       retired = task.terminal;
@@ -2138,17 +2230,7 @@ commands.archive = ({ values, positionals: ids }) => {
   const { chosen, resting } = mutate(project, (s) => {
     const chosen = values.done ? s.tasks.filter((t) => t.status === "done" && !t.archived) : ids.map((id) => taskOf(s, id));
     if (!chosen.length && !values.done) refuse("Which task? Or --done for every finished one.");
-    const live = liveTerminals(), names = new Set(chosen.map((t) => t.id)), resting = [];
-    for (const task of chosen) {
-      if (task.launching || (agentOf(task) && live.has(agentOf(task)))) refuse(`An agent is on ${task.id}. Run: ${SELF} stop ${task.id}`);
-      if (task.status === "done") continue;
-      const needed = s.tasks.filter((t) => !t.archived && t.status !== "done" && !names.has(t.id) && t.after.includes(task.id)).map((t) => t.id);
-      if (needed.length) refuse(`${needed.join(", ")} still waits for ${task.id}. Archive that too, or change it: ${SELF} edit ${needed[0]} --no-after`);
-    }
-    for (const task of chosen) {
-      resting.push(task.terminal, task.reviewer);
-      Object.assign(task, { archived: task.archived ?? Date.now(), terminal: null, reviewer: null, status: { working: "stopped", review: "submitted" }[task.status] ?? task.status });
-    }
+    const resting = archiveTasks(s, chosen);
     return { chosen, resting };
   });
   resting.forEach(kill);
@@ -2193,10 +2275,10 @@ commands.limit = ({ values }) => {
 
 commands.ask = ({ values, positionals: words }) => {
   const text = words.join(" ") || refuse("Ask what?");
-  const project = currentProject(values.project), jiyu = jiyuTerminal();
+  const project = currentProject(values.project), issueId = messageIssue(load(project), values), jiyu = jiyuTerminal();
   const id = mutate(project, (s) => {
-    const id = chosenManager(s, values), question = { text, at: Date.now(), ...(values.issue ? { issue: Number(values.issue) } : {}), ...(jiyu ? { with: "jiyu" } : {}) };
-    if (values.issue && !s.handed?.some((x) => String(x.issue) === values.issue)) refuse(`Issue ${values.issue} isn't with ${project}.`);
+    const id = chosenManager(s, values), question = { text, at: Date.now(), ...(issueId ? { issue: Number(issueId) } : {}), ...(jiyu ? { with: "jiyu" } : {}) };
+    if (issueId && !s.handed?.some((x) => String(x.issue) === issueId && (x.manager ?? LEAD) === id)) refuse(`Issue ${issueId} isn't with ${project}/${id}. Use --issue <held issue>, or --task <linked task>.`);
     if ((id === LEAD ? s : managerRef(s, id)).question) refuse(`Your last question is still open, and a new one would replace it. Wait for the answer, or clear it with ${SELF} answer and ask both together.`);
     if (id === LEAD) s.question = question; else managerRef(s, id).question = question;
     if (!jiyu) chatted(s, id, "manager", text, question.at);
@@ -2278,7 +2360,19 @@ function describe(state, live, archived = false) {
 
 commands.status = ({ values }) => {
   if (!values.all && !values.project && isJiyu()) return commands.overview();
-  if (values.all) return say(JSON.stringify(projects().map((p) => { const s = load(p); return { ...s, workspace: path.join(WORKSPACES, p), performance: performance(s) }; })));
+  if (values.all) {
+    const live = liveTerminals();
+    return say(JSON.stringify(projects().map((p) => {
+      const s = load(p);
+      return { ...s, workspace: path.join(WORKSPACES, p), performance: performance(s), tasks: s.tasks.map((t) => ({
+        ...t, issue: t.issue ?? null, noIssue: t.noIssue ?? null, since: t.since ?? null,
+        model: t.model ?? t.runs?.at(-1)?.model ?? config.roles[t.role]?.model ?? null,
+        manager: ownerOf(t), liveTerminal: live.has(agentOf(t)) ? agentOf(t) : null,
+        usageLimit: cutOff(p, t, slotOf(t), live) ?? t.usageLimit ?? null,
+        ended: t.ended ?? null,
+      })) };
+    })));
+  }
   say(describe(load(currentProject(values.project)), liveTerminals(), values.archived));
 };
 
@@ -2335,8 +2429,9 @@ const HELP = `factory: a manager agent per project, with workers under it
                                   Stops its agents. --base: the repo's commit the project was copied from
   status [--archived | --all]     every task and its next step (--all: JSON for every project)
   stop <task>... | --all          stop agents; their files stay
-  edit <task> [--role r] [--model m] [--effort e] [--title t] [--spec s | --spec-file f] [--after task... | --no-after]
-                                  change a task no agent is on. A new role resets model and effort
+  edit <task> [--issue n | --no-issue "why"] [--role r] [--model m] [--effort e] [--title t] [--spec s | --spec-file f] [--after task... | --no-after]
+                                  change a task; issue-only edits also work with a live agent or finished task
+                                  other edits need no agent on it. A new role resets model and effort
   archive <task>... | --done      take tasks off the board and keep them (--done: every finished one)
   unarchive <task>...             put them back
   hire <id> --title "..." --duty "..."
@@ -2351,7 +2446,7 @@ const HELP = `factory: a manager agent per project, with workers under it
   answer <text>                   answer a manager's question
 
 Used by the manager
-  add <task> --title t --role r --spec s | --spec-file f [--model m] [--effort e] [--after task]... [--repo id] [--branch name]
+  add <task> --title t --role r --spec s | --spec-file f [--model m] [--effort e] [--issue n | --no-issue "why"] [--after task]... [--replaces task]... [--repo id] [--branch name]
   start <task> [--role r] [--model m] [--effort e]
                                   give it a worktree and an agent
                                   start, review and rework refuse when a plan is at its line; --anyway goes ahead
@@ -2369,9 +2464,9 @@ Used by the manager
   check ["command"] [--repo id]   what must pass before a merge
   merge <task>                    merge an approved task
   chat <text>                     write to the person, on Home: an answer to what they wrote, not a report
-  ask <question> [--issue n]      ask Jiyu, or the person when Jiyu isn't running
+  ask <question> [--issue n | --task id]      ask Jiyu, or the person when Jiyu isn't running
   finish <summary>                the project is complete
-  report win|setback|blocker <text> [--next <text>] [--issue n]
+  report win|setback|blocker <text> [--next <text>] [--issue n | --task id]
                                   tell Jiyu and the person, in your own words
   take <n>                        start work Jiyu handed over
   measure [set "..." "..."] | <n> <result>
@@ -2399,8 +2494,8 @@ Used by Jiyu
                                   Home shows you on it until you answer; take it again to show you went on
   home accept <n>, home reject <n>, home done <n>
                                   only when the person said so
-  home hand <n> --project p <text>
-                                  give an accepted issue to a factory; move a handed issue
+  home hand <n> --project p [--manager m] [--also | --from p/m] <text>
+                                  give an issue to a factory; --also adds a holder; --from chooses one to move
   home hold <n>, home resume <n>  pause an accepted issue; only when the person said so
   home urgent <n>                 mark it urgent, or not any more
   home yours <n>                  the person does it
@@ -2428,7 +2523,7 @@ function main([command, ...argv]) {
   const text = { type: "string" }, flag = { type: "boolean" };
   const args = parseArgs({ args: argv, allowPositionals: true, options: {
     branch: text, message: text, pattern: text, dry: flag, project: text, base: text, brief: text, "brief-file": text, title: text, role: text, spec: text, "spec-file": text, after: { type: "string", multiple: true },
-    notes: text, runs: text, workers: text, model: text, effort: text, manager: text, duty: text, repo: text, path: text, check: text, due: text, next: text, issue: text, sector: text, needs: flag, ready: flag, weakness: text, evidence: text, change: text, result: text, now: flag, anyway: flag, reset: flag, none: flag, detach: flag, "no-after": flag, done: flag, archived: flag, all: flag, background: flag, "no-open": flag, "no-check": flag, json: flag } });
+    notes: text, runs: text, workers: text, model: text, effort: text, manager: text, duty: text, repo: text, path: text, check: text, due: text, next: text, issue: text, "no-issue": text, task: text, also: flag, from: text, replaces: { type: "string", multiple: true }, sector: text, needs: flag, ready: flag, weakness: text, evidence: text, change: text, result: text, now: flag, anyway: flag, reset: flag, none: flag, detach: flag, "no-after": flag, done: flag, archived: flag, all: flag, background: flag, "no-open": flag, "no-check": flag, json: flag } });
   uploadCommand = ["upload", "uploads"].includes(command);
   logCaller(command, args);
   commands[command](args);
