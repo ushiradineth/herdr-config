@@ -704,6 +704,16 @@ commands.retire = ({ values, positionals: [id] }) => {
   const { moved, resting } = mutate(project, (s) => {
     const mine = s.tasks.filter((t) => ownerOf(t) === id), resting = mine.flatMap((t) => [t.terminal, t.reviewer]);
     for (const t of mine) { delete t.manager; t.terminal = null; t.reviewer = null; }
+    for (const entry of (s.handed ?? []).filter((x) => x.manager === id)) {
+      entry.manager = LEAD;
+      const lead = s.handed.find((x) => x !== entry && x.issue === entry.issue && (x.manager ?? LEAD) === LEAD);
+      if (!lead) continue;
+      lead.text = [lead.text, entry.text].filter(Boolean).join("\n\n");
+      if (!entry.won) delete lead.won;
+      if (!entry.taken) delete lead.taken;
+      for (const flag of ["hold", "done"]) if (entry[flag]) lead[flag] = true;
+      s.handed = s.handed.filter((x) => x !== entry);
+    }
     s.managers = s.managers.filter((m) => m.id !== id);
     return { moved: mine.filter((t) => t.status !== "done" && !t.archived).map((t) => t.id), resting };
   });
@@ -1381,9 +1391,7 @@ function handOver([id, ...words], { project, manager, also, from }) {
     if (also && from) refuse("Use --also to keep every holder, or --from <project>/<manager> to move one; not both.");
     const existing = holders.find((h) => h.state.project === project && (h.entry.manager ?? LEAD) === nextManager);
     const renewing = also && existing?.entry.won;
-    if (existing && !renewing) refuse(existing.entry.won
-      ? `The part of ${project}/${nextManager} is finished. Give it more work: ${SELF} home hand ${id} --also --project ${project} --manager ${nextManager} "<goal, reasons, limits>"`
-      : `Issue ${id} is already with ${project}/${nextManager}. Use: ${SELF} tell --project ${project} --manager ${nextManager} "..."`);
+    if (existing && !renewing) refuse(`Issue ${id} is already with ${project}/${nextManager}. Use: ${SELF} tell --project ${project} --manager ${nextManager} "..."`);
     if (!also && holders.length) {
       if (!from && holders.length > 1) refuse(`Issue ${id} has several holders: ${holders.map((h) => `${h.state.project}/${h.entry.manager ?? LEAD}`).join(", ")}. Run: ${SELF} home hand ${id} --from <project>/<manager> --project ${project} "...". To keep them all: ${SELF} home hand ${id} --also --project ${project} "..."`);
       const matches = from ? holders.filter((h) => from === h.state.project || from === `${h.state.project}/${h.entry.manager ?? LEAD}`) : holders;
@@ -1400,7 +1408,7 @@ function handOver([id, ...words], { project, manager, also, from }) {
     });
     leave(home, issue);
     // Keep the first project's display field for the existing Home mods.
-    if (!holders.length || (oldHolder?.state.project === issue.project && !holdersOf(id).some((h) => h.state.project === issue.project))) issue.project = holdersOf(id)[0]?.state.project ?? project;
+    if (!holdersOf(id).some((h) => h.state.project === issue.project)) issue.project = project;
     issue.status = "handed";
     happened(issue, "handed", "jiyu");
   });
@@ -1417,14 +1425,16 @@ commands.report = ({ values, positionals: [kind, ...words] }) => {
   const project = currentProject(values.project), state = load(project), text = short(words.join(" "), 400, "A report"), next = values.next ? short(values.next, 200, "Next") : null;
   const id = chosenManager(state, values), issueId = messageIssue(state, values);
   if (issueId && kind !== "win") refuse("--issue and --task complete a holder's work, so use: factory report win \"...\" --task <task> (or --issue <n>).");
-  let shared = false;
+  let shared = false, entry;
   if (issueId) changeHome((home) => {
     const holders = holdersOf(issueId);
-    const own = holders.find((h) => h.state.project === project && (h.entry.manager ?? LEAD) === id);
-    if (!own) refuse(`Issue ${issueId} isn't with ${project}/${id}. Run: ${SELF} report win "..." --issue <held issue>.`);
+    const ours = holders.filter((h) => h.state.project === project).map((h) => h.entry);
+    if (!ours.length) refuse(`Issue ${issueId} isn't with ${project}. Use --issue <held issue>.`);
+    entry = ours.find((x) => (x.manager ?? LEAD) === id) ?? (ours.length === 1 ? ours[0] : null);
+    if (!entry) refuse(`Issue ${issueId} has several parts in ${project}: ${ours.map((x) => x.manager ?? LEAD).join(", ")}. Report for one: ${SELF} report win "..." --issue ${issueId} --manager <manager>.`);
     const closed = home.issues.find((x) => String(x.id) === issueId && ["complete", "archived"].includes(x.status));
     const issue = closed || issueOf(home, issueId, "handed");
-    expectFinished(issueId, [state], id);
+    expectFinished(issueId, [state], ours.length === 1 ? undefined : entry.manager ?? LEAD);
     if (issue.hold) refuse(`Issue ${issueId} is on hold until the person resumes it.`);
     shared = holders.length > 1;
     if (!closed && !shared) complete(home, issue, text);
@@ -1432,8 +1442,8 @@ commands.report = ({ values, positionals: [kind, ...words] }) => {
   const who = mutate(project, (s) => {
     s.reports = [...(s.reports ?? []), { at: Date.now(), manager: id, kind, text, next, ...(issueId ? { issue: Number(issueId) } : {}) }].slice(-100);
     if (issueId) {
-      if (shared) s.handed.find((x) => String(x.issue) === issueId && (x.manager ?? LEAD) === id).won = Date.now();
-      else s.handed = (s.handed ?? []).filter((x) => String(x.issue) !== issueId || (x.manager ?? LEAD) !== id);
+      if (shared) s.handed.find((x) => String(x.issue) === issueId && (x.manager ?? LEAD) === (entry.manager ?? LEAD)).won = Date.now();
+      else s.handed = s.handed.filter((x) => String(x.issue) !== issueId);
     }
     return titleOf(managerRef(s, id));
   });
@@ -1619,12 +1629,12 @@ commands.heard = ({ positionals: [terminal] }) => {
 commands.take = ({ values, positionals: [id] }) => {
   const project = currentProject(values.project);
   const again = mutate(project, (s) => {
-    const me = chosenManager(s, values);
-    const at = s.handed?.find((x) => String(x.issue) === id && (x.manager ?? LEAD) === me) ?? refuse(`No work "${id ?? ""}" from Jiyu.`), again = Boolean(at.taken);
-    if (at.won) refuse(`Your part of issue ${id} is finished. Ask Jiyu to give it more work: ${SELF} home hand ${id} --also --project ${project} --manager ${me} "<goal, reasons, limits>"`);
-    if (at.done) refuse(`The person is done with issue ${id}. Do only what Jiyu asks for it.`);
-    if (at.hold) refuse(`Issue ${id} is on hold until the person resumes it.`);
-    at.taken ??= Date.now();
+    const entries = (s.handed ?? []).filter((x) => String(x.issue) === id);
+    if (!entries.length) refuse(`No work "${id ?? ""}" from Jiyu for ${project}.`);
+    if (entries.some((x) => x.done)) refuse(`The person is done with issue ${id}. Do only what Jiyu asks for it.`);
+    if (entries.some((x) => x.hold)) refuse(`Issue ${id} is on hold until the person resumes it.`);
+    const again = entries.every((x) => x.taken);
+    for (const at of entries) at.taken ??= Date.now();
     return again;
   });
   if (!again) changeHome((home) => { const issue = home.issues.find((x) => String(x.id) === id); if (issue) happened(issue, "started", "factory"); });
@@ -1867,12 +1877,8 @@ function taskLink(state, values, named = [], editing = false) {
       if (!loadHome().issues.some((x) => String(x.id) === issue)) refuse(`No issue ${issue}. Use ${form}.`);
     } else {
       const handed = (state.handed ?? []).filter((x) => String(x.issue) === issue);
-      const entries = handed.filter((x) => !x.hold && !x.done), manager = chosenManager(state, values);
-      const entry = entries.find((x) => (x.manager ?? LEAD) === manager) ?? entries.find((x) => !x.won) ?? entries[0];
-      if (entry?.won) refuse(`${source}: the part of ${state.project}/${entry.manager ?? LEAD} is finished. Ask Jiyu to give it more work: ${SELF} home hand ${issue} --also --project ${state.project} --manager ${entry.manager ?? LEAD} "<goal, reasons, limits>". Or use --issue <n> of an active issue, or --no-issue "<why>".`);
-      if (!entry) {
-        const previous = handed.find((x) => (x.manager ?? LEAD) === manager) ?? handed[0];
-        const reason = previous?.hold ? "is on hold" : previous?.done ? "is done" : `is not with ${state.project}`;
+      if (!handed.some((x) => !x.hold && !x.done)) {
+        const reason = handed.some((x) => x.hold) ? "is on hold" : handed.some((x) => x.done) ? "is done" : `is not with ${state.project}`;
         refuse(`${source} ${reason}. Use --issue <n> of an active issue, or --no-issue "<why>".`);
       }
     }
@@ -2298,7 +2304,7 @@ commands.ask = ({ values, positionals: words }) => {
   const project = currentProject(values.project), issueId = messageIssue(load(project), values), jiyu = jiyuTerminal();
   const id = mutate(project, (s) => {
     const id = chosenManager(s, values), question = { text, at: Date.now(), ...(issueId ? { issue: Number(issueId) } : {}), ...(jiyu ? { with: "jiyu" } : {}) };
-    if (issueId && !s.handed?.some((x) => String(x.issue) === issueId && (x.manager ?? LEAD) === id)) refuse(`Issue ${issueId} isn't with ${project}/${id}. Use --issue <held issue>, or --task <linked task>.`);
+    if (issueId && !s.handed?.some((x) => String(x.issue) === issueId)) refuse(`Issue ${issueId} isn't with ${project}. Use --issue <held issue>, or --task <linked task>.`);
     if ((id === LEAD ? s : managerRef(s, id)).question) refuse(`Your last question is still open, and a new one would replace it. Wait for the answer, or clear it with ${SELF} answer and ask both together.`);
     if (id === LEAD) s.question = question; else managerRef(s, id).question = question;
     if (!jiyu) chatted(s, id, "manager", text, question.at);
