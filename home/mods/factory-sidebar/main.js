@@ -188,10 +188,9 @@ export default class FactorySidebar extends View {
   }
 
   navPart(t, compact) {
-    const page = stack()?.active, onBoard = page === "factory", onCompany = page === "company", space = shared("factory.status")?.jiyu?.space;
-    const jiyu = this.jiyu(), atHome = !onBoard && !onCompany && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
+    const onBoard = stack()?.active === "factory", space = shared("factory.status")?.jiyu?.space;
+    const jiyu = this.jiyu(), atHome = !onBoard && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
     const board = () => { if (!onBoard) run("layout.select", { stack: "main-stack", child: "factory" }); };
-    const company = () => { if (!onCompany) run("layout.select", { stack: "main-stack", child: "company" }); };
     // Questions and stuck agents; the status bar reads them from the factory.
     const status = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x.status]));
     const waiting = (shared("factory.status")?.waits ?? []).filter((x) => x === null || NEEDS.includes(status.get(x))).length;
@@ -218,13 +217,11 @@ export default class FactorySidebar extends View {
       return v_flex().size_full().items_center().pt(2).gap(2)
         .child(cell("factory-home", this.m("house"), showHome, waiting ? `Home · ${waiting} waiting for you` : "Home", waiting || jiyu?.status === "blocked" ? t.blocked : atHome ? t.foreground : undefined))
         .child(cell("factory-board", this.m("board"), board, "Factory", onBoard ? t.foreground : undefined))
-        .child(cell("factory-company", this.m("company"), company, "Company", onCompany ? t.foreground : undefined))
         .child(cell("factory-more", I("layers"), more, "More"));
     }
     return v_flex().size_full().pt(2).gap(1)
       .child(this.nav(t, "factory-home", this.m("house"), "Home", showHome, homeState, atHome))
       .child(this.nav(t, "factory-board", this.m("board"), "Factory", board, null, onBoard))
-      .child(this.nav(t, "factory-company", this.m("company"), "Company", company, null, onCompany))
       .child(this.nav(t, "factory-more", I("layers"), "More", more));
   }
 

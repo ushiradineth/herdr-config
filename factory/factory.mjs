@@ -1113,9 +1113,8 @@ function dropImages() {
     if (!shown.includes(file) && (gone.includes(file) || Date.now() - fs.statSync(file).mtimeMs > 86400000)) fs.rmSync(file, { force: true });
   }
 }
-// The whole first line of an issue in words. nameOf cuts it to 80 characters for lines of text.
-const fullNameOf = (issue) => issue.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture";
-const nameOf = (issue) => fullNameOf(issue).slice(0, 80);
+// The first line of an issue in words, for a line about it.
+const nameOf = (issue) => (issue.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture").slice(0, 80);
 // Jiyu answers what the person last said, not what they said before it.
 const expectRead = (issue) => { if (isJiyu() && issue.inbox && !issue.inbox.taken) refuse(`Issue ${issue.id} has something new from the person. Read it first: ${SELF} home take ${issue.id}`); };
 const leave = (home, issue) => { if (home.on === issue.id) home.on = null; };
@@ -1470,44 +1469,6 @@ function logCaller(command, args) {
   } catch {}
 }
 
-// A task's title without its kind of commit: "feat(voice): mood" → "Mood".
-const inWords = (title) => {
-  const s = title.replace(/^[a-z]+(\([^)]*\))?!?:\s*/, "");
-  return s ? s[0].toUpperCase() + s.slice(1) : title;
-};
-// A terminal's title without its spinner or mark; null when it only names a folder.
-const titleWords = (title) => {
-  const s = (title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "").trim();
-  return s && !/^[~/]|^[A-Za-z]:\\/.test(s) ? s : null;
-};
-// Adds each one's sector, what it is on and since when, for the Company page. Not in identities(): the
-// caller log runs that on many commands.
-function forCompany(all, live) {
-  const states = new Map(projects().map(load).map((s) => [s.project, s])), home = loadHome();
-  const issueName = (id) => {
-    const issue = home.issues.find((x) => x.id === id);
-    return issue ? fullNameOf(issue) : null;
-  };
-  for (const x of all) {
-    const state = states.get(x.project), [, id] = x.name.split("/");
-    let t = x.state === "not running" ? undefined : live.get(x.terminal);
-    // `hc ls` has neither the title nor the time of the last change. One that fails leaves them unknown.
-    if (t && t.status_ms === undefined) try { t = JSON.parse(exec("hc", ["get", "--json", x.terminal], { timeout: 100 }).out); } catch {}
-    let on = null;
-    if (x.role === "manager") {
-      const at = (state.handed ?? []).filter((h) => h.manager === id && h.taken && !h.hold && !h.done).sort((a, b) => a.taken - b.taken).at(-1);
-      on = (at && issueName(at.issue)) ?? titleWords(t?.title);
-    } else if (x.role === "assistant") on = issueName(home.on);
-    else if (x.role === "session") on = titleWords(t?.title);
-    else if (state) {
-      const task = state.tasks.find((task) => task.id === id);
-      on = task ? inWords(task.title) : null;
-    }
-    Object.assign(x, { sector: state ? sectorIn(state) : null, on, since: t?.status_ms ?? null });
-  }
-  return all;
-}
-
 commands.who = ({ values, positionals: [terminal] }) => {
   if (!terminal) {
     const hidden = new Set();
@@ -1515,8 +1476,8 @@ commands.who = ({ values, positionals: [terminal] }) => {
       hidden.add(`${s.project}/${t.id}`);
       hidden.add(`${s.project}/${t.id}/review`);
     }
-    const live = liveTerminals(), all = identities(live).filter((x) => x.state !== "not running" || !hidden.has(x.name));
-    if (values.json) return say(JSON.stringify(forCompany(all, live), null, 2));
+    const all = identities().filter((x) => x.state !== "not running" || !hidden.has(x.name));
+    if (values.json) return say(JSON.stringify(all.map((x) => ({ ...x, sector: x.project ? sectorIn(load(x.project)) : null })), null, 2));
     const shown = new Set();
     const show = (x, depth) => {
       if (shown.has(x.name)) return;
