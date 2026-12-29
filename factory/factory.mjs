@@ -1980,16 +1980,22 @@ commands.repo = ({ values, positionals: [id, dir] }) => {
   say(`Attached ${at.repo} on ${at.main}. Tasks for it: ${SELF} add <task> --repo ${id} ...`);
 };
 
-// Gives up an attached repository, so another project can adopt it. Nothing on disk is deleted.
+// Gives up an attached repository, so another project can adopt it. Only a clean merge worktree is removed.
 function detach(project, id) {
   const at = mutate(project, (s) => {
     if (isWorking() && !isJiyu() && caller(s) !== LEAD) refuse("Only the lead manager, the person and Jiyu may detach a repository.");
     const at = homeOf(s, id || refuse(`Usage: ${SELF} repo <id> --detach`));
-    const open = s.tasks.filter((t) => t.repo === id && t.status !== "done").map((t) => `${t.id} (${t.archived ? "archived, " : ""}${t.status})`);
+    const open = s.tasks.filter((t) => t.repo === id && !t.archived && t.status !== "done").map((t) => `${t.id} (${t.status})`);
     if (open.length) refuse(`Tasks still work in ${id}: ${open.join(", ")}. Finish or drop them first.`);
     const ours = path.join(fs.existsSync(WORKSPACES) ? fs.realpathSync(WORKSPACES) : WORKSPACES, project) + path.sep;
     const trees = git(at.repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith(`worktree ${ours}`)).map((l) => l.slice(9));
-    if (trees.length) refuse(`${project} still has worktrees of ${at.repo}: ${trees.join(", ")}. Remove them first: git -C ${quote(at.repo)} worktree remove <folder>`);
+    const merging = trees.find((t) => t === `${ours}_merge-${id}`); // merge's own, not a task's
+    const others = trees.filter((t) => t !== merging);
+    if (others.length) refuse(`${project} still has worktrees of ${at.repo}: ${others.join(", ")}. Remove them first: git -C ${quote(at.repo)} worktree remove <folder>`);
+    if (merging) {
+      if (fs.existsSync(merging) && git(merging, "status", "--porcelain")) refuse(`${merging} has uncommitted changes. Clear them first.`);
+      git(at.repo, "worktree", "remove", merging);
+    }
     const record = s.uploads?.repositories[at.repo];
     if (record) { restorePush(at.repo, record); delete s.uploads.repositories[at.repo]; }
     s.repos = s.repos.filter((r) => r.id !== id);
@@ -2087,6 +2093,8 @@ commands.unarchive = ({ values, positionals: ids }) => {
   mutate(currentProject(values.project), (s) => ids.forEach((id) => {
     const task = taskOf(s, id);
     if (!task.archived) refuse(`${id} isn't archived.`);
+    if (task.status !== "done" && task.repo && !s.repos?.some((r) => r.id === task.repo))
+      refuse(`${id} works in ${task.repo}, which is no longer attached. Attach it again first: ${SELF} repo ${task.repo} <folder>`);
     delete task.archived;
     if (task.status !== "done") s.status = "active";
   }));

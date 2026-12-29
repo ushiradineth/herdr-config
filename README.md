@@ -110,7 +110,7 @@ or can't be told, one line goes to `log.jsonl` in `~/.local/state/factory-caller
 command names only. It is log only: `wouldRefuse` changes nothing.
 
 `factory repo <id> <folder>` attaches another repository to a project; `factory repo <id> --detach`
-gives it up, once its tasks are done, so that another project can adopt it.
+gives it up, once its tasks are done or archived, so that another project can adopt it.
 
 ## Team repositories
 
