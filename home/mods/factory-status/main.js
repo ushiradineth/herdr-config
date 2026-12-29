@@ -159,7 +159,7 @@ export default class FactoryStatus extends View {
         }
       }
       const page = await readTextFile(`${home()}/.local/state/factory/home.json`).then(JSON.parse, () => null);
-      for (const x of page?.issues.map((x) => ({ ...x, name: x.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture" })) ?? []) {
+      for (const x of page?.issues.map((x) => ({ ...x, name: x.title ?? x.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture" })) ?? []) {
         const last = x.thread.findLast((m) => m.by === "jiyu" && !m.event);
         if (last && !x.hold && (x.status === "review" || x.needs)) questions.push({ key: `issue/${x.id}`, title: x.status === "review" ? "Jiyu needs your call" : "Jiyu needs you", text: x.name, at: last.at });
       }

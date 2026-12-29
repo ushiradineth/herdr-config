@@ -1081,6 +1081,10 @@ const short = (text, max, what) => {
   const line = (text ?? "").trim();
   return line && line.length <= max ? line : refuse(`${what} is 1 to ${max} characters.`);
 };
+const shortTitle = (text) => {
+  if (/[\r\n]/.test(text ?? "")) refuse("A title must fit on one line.");
+  return short(text, 60, "A title");
+};
 function dueDate(text) {
   const m = /^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d))?$/.exec(text) ?? refuse("Write the date as 2027-01-31 or \"2027-01-31 09:00\".");
   const [y, mo, d, h, min] = [m[1], m[2], m[3], m[4] ?? 0, m[5] ?? 0].map(Number), date = new Date(y, mo - 1, d, h, min);
@@ -1113,8 +1117,8 @@ function dropImages() {
     if (!shown.includes(file) && (gone.includes(file) || Date.now() - fs.statSync(file).mtimeMs > 86400000)) fs.rmSync(file, { force: true });
   }
 }
-// The first line of an issue in words, for a line about it.
-const nameOf = (issue) => (issue.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture").slice(0, 80);
+// The name of an issue, for a line about it.
+const nameOf = (issue) => issue.title ?? (issue.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture").slice(0, 80);
 // Jiyu answers what the person last said, not what they said before it.
 const expectRead = (issue) => { if (isJiyu() && issue.inbox && !issue.inbox.taken) refuse(`Issue ${issue.id} has something new from the person. Read it first: ${SELF} home take ${issue.id}`); };
 const leave = (home, issue) => { if (home.on === issue.id) home.on = null; };
@@ -1202,30 +1206,35 @@ const HOME = {
     if (by === "person") { toJiyu(issue, 0); return { ring: true }; }
     return `Issue ${id} added.`;
   },
-  propose: (home, [id, ...words], { project }) => {
+  propose: (home, [id, ...words], { project, title }) => {
     const issue = issueOf(home, id, "jiyu", "review");
+    const name = title === undefined ? undefined : shortTitle(title);
     if (project) load(project);
     expectRead(issue);
     write(issue, "jiyu", words);
+    if (name !== undefined) issue.title = name;
     leave(home, issue);
     Object.assign(issue, { project: project ?? issue.project, status: "review" });
     return "On Home for the person to accept, reject or answer.";
   },
   // A message in an issue. The person's hands a proposal back to Jiyu; --needs says Jiyu's needs their answer, --ready that it is theirs to try.
-  reply: (home, [id, ...words], { needs, ready }) => {
+  reply: (home, [id, ...words], { needs, ready, title }) => {
     const issue = issueOf(home, id, ...OPEN, "complete");
+    const name = title === undefined ? undefined : shortTitle(title);
     if (issue.summary) refuse(`Issue ${id} is complete. Open a new one.`);
     if (isJiyu()) {
       expectRead(issue);
       if (needs && ready) refuse("Pass --needs for a question or --ready for something to try, not both.");
       if ((needs || ready) && !["waiting", "handed", ...(needs ? ["complete"] : [])].includes(issue.status)) refuse("--needs and --ready are for an accepted issue. Before that: home propose.");
       const text = write(issue, "jiyu", words);
+      if (name !== undefined) issue.title = name;
       if (needs || ready) Object.assign(issue, { needs: true, ready: ready ? text : false });
       leave(home, issue);
       return;
     }
     toJiyu(issue);
     write(issue, "person", words);
+    if (name !== undefined) issue.title = name;
     if (issue.status === "review") issue.status = "jiyu";
     Object.assign(issue, { needs: false, ready: false });
     return { ring: true, now: issue.urgent };
@@ -1291,6 +1300,12 @@ const HOME = {
     home.sections = ids;
   },
   title: (home, [id, ...words], { none }) => {
+    if (/^\d+$/.test(id ?? "")) {
+      const issue = issueOf(home, id);
+      if (none) delete issue.title;
+      else issue.title = shortTitle(words.join(" "));
+      return;
+    }
     if (!Object.hasOwn(SECTIONS, id ?? "")) refuse(`No section "${id ?? ""}". There is: ${Object.keys(SECTIONS).join(", ")}.`);
     if (none) delete home.titles[id]; else home.titles[id] = short(words.join(" "), 32, "A title");
   },
@@ -2329,9 +2344,9 @@ Used by Jiyu
   home brief <text> | --none      the briefing: a few lines of Markdown
   home issue <text> [--due "2027-01-31 09:00"]
                                   open an issue
-  home propose <n> <text> [--project p]
+  home propose <n> <text> [--project p] [--title "..."]
                                   your thoughts and plan, for the person to accept or reject
-  home reply <n> <text> [--needs | --ready]
+  home reply <n> <text> [--needs | --ready] [--title "..."]
                                   write in it; --needs: it can't go on without the person;
                                   --ready: finished, for them to try and press Done
   home take <n>                   pick up an issue from your inbox: what is new in it, and what to do.
@@ -2349,7 +2364,7 @@ Used by Jiyu
   who <terminal>                  what the person calls it, and what it is on, as JSON
   heard <terminal>                whether its last turn answered the person or an agent
   home sections <id>...           which sections show, in order: ${Object.keys(SECTIONS).join(" ")}
-  home title <id> <text> | --none rename a section
+  home title <id> <text> | --none rename a section or issue
   home seen                       the person has caught up
   lessons add <text> [--project p] | drop <n>
                                   what every factory should know

@@ -51,7 +51,9 @@ lists it); the managers write their own reports and lessons there.
   to something else: answer first, or take that.
 - Issues, shared with Shu: each is a conversation until Shu accepts or rejects it. Look into it, then
   `home propose` your thoughts, concerns and plan, and name the factory. Shu answers there or here; keep
-  at it until it is settled. Nothing goes to a factory before Shu accepts, your own ideas included. Run
+  at it until it is settled. Title an issue with your first answer (`--title "..."` on `home propose` or
+  `home reply`, or `home title <n> "..."`), and change it only when it would mislead. Nothing goes to a
+  factory before Shu accepts, your own ideas included. Run
   `home accept`, `home reject`, `home done`, `home hold` or `home resume` only when Shu said so here. Then `home hand` it over.
 - After that, keep its status true: `home reply --needs` when it can't go on without Shu, and
   `home reply --ready` when it is finished for them to try. Name what you do once they press Done, such as
