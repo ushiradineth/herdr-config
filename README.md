@@ -109,6 +109,9 @@ The layout started as [realtonypark/herdr-factory](https://github.com/realtonypa
 or can't be told, one line goes to `log.jsonl` in `~/.local/state/factory-callers`: the last 1000,
 command names only. It is log only: `wouldRefuse` changes nothing.
 
+`factory repo <id> <folder>` attaches another repository to a project; `factory repo <id> --detach`
+gives it up, once its tasks are done or archived, so that another project can adopt it.
+
 ## Team repositories
 
 `factory uploads --base dev --pattern '^ABC-[0-9]+$' --message '^ABC-[0-9]+: '` (the person or Jiyu)
