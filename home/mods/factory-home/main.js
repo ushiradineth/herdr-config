@@ -98,6 +98,7 @@ export default class FactoryHome extends View {
     this.thread = ScrollHandle.new(); // its conversation
     this.newest = 0; // the row of its newest message, as last drawn
     this.replies = new Map(); // one text box per conversation
+    this.finished = new Set();
     this.unsent = new Set(); // the text boxes with something in them
     this.drafts = {};
     this.edited = new Set();
@@ -169,6 +170,7 @@ export default class FactoryHome extends View {
           if (!this.edited.has("new") && this.drafts.new) { this.newIssue.set_value(this.drafts.new); this.unsent.add("new"); }
         }
         if (said(this.page) !== before) this.toNewest(cx);
+        else if (typeof this.open === "number") this.keepBottom(cx);
         if (!this.shown()) this.open = "jiyu";
         this.markRead();
         this.prepareAnswers();
@@ -183,6 +185,16 @@ export default class FactoryHome extends View {
   // Rows can only be scrolled to once they are drawn.
   toNewest(cx) {
     cx.timer.after(60, (cx) => { if (this.newest >= 0) this.thread.scroll_to_item(this.newest); cx.notify(); });
+  }
+
+  keepBottom(cx) {
+    const y = this.thread.offset().y, open = this.open;
+    if (y + this.thread.viewport_size().height < this.thread.content_size().height - 1) return;
+    cx.timer.after(60, (cx) => {
+      if (this.open !== open || this.thread.offset().y !== y) return;
+      if (this.newest >= 0) this.thread.scroll_to_item(this.newest);
+      cx.notify();
+    });
   }
 
   act(args, cx, then) {
@@ -627,11 +639,54 @@ export default class FactoryHome extends View {
       rows.push(mine ? h_flex().w_full().mt(first ? 6 : 0).pl(64).justify_end().child(bubble)
         : h_flex().w_full().mt(first ? 6 : 0).pr(40).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(h_flex().flex_1().min_w(0).child(bubble)));
     });
+    if (!x.manager && x.id !== "jiyu") rows.push(...this.issueWork(t, x));
     if (this.isOn(x)) rows.push(h_flex().w_full().mt(6).gap(8).items_end().child(face())
       .child(h_flex().h(34).px(13).gap(4).items_center().rounded(17).border_1().border_color(t.border).text_size(16).text_color(t.muted)
         .children([0, 1, 2].map((i) => div().w(7).flex_none().frames([0, 1, 2, 3].map((n) => (n === i ? "•" : "·")), 260)))));
     this.newest = rows.length - 1;
     return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(rows.map((row) => row.flex_none()));
+  }
+
+  issueWork(t, x) {
+    const groups = [];
+    for (const p of this.projects) {
+      const tasks = p.tasks.filter((task) => task.issue != null && String(task.issue) === String(x.id) && (task.status === "done" || !task.archived));
+      for (const m of managersOf(p)) {
+        const mine = tasks.filter((task) => (task.manager ?? LEAD) === m.id);
+        if (mine.length) groups.push({ key: `${p.project}/${m.id}`, name: this.chatWith(`${p.project}/${m.id}`).name, tasks: mine });
+      }
+    }
+    const middle = () => h_flex().w_full().min_w(0).py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
+    const row = (task, key) => {
+      const state = task.status === "done" ? "done" : task.usageLimit ? "usage limit" : { queued: "waiting", working: "working", submitted: "in review", review: "in review", changes: "sent back", approved: "approved", stopped: "stopped" }[task.status];
+      const since = task.status !== "done" && task.usageLimit ? task.usageLimit.at : task.since;
+      const text = `${task.id} · ${task.modelName ?? task.model ?? "Unknown model"} · ${state}${since == null ? "" : ` · ${ago(since)}`}`;
+      const address = task.liveTerminal ?? (task.status === "review" ? task.reviewer : task.terminal);
+      const live = address && terminals().some((a) => a.address === address && a.state === "live");
+      return middle().id(`home-work-${x.id}-${key}/${task.id}`).when(Boolean(live), (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click(() => showAgent(address)))
+        .child(this.dot(t, { working: t.working, "in review": t.working, approved: t.done, done: t.done, "usage limit": t.blocked }[state] ?? t.dim))
+        .child(div().min_w(0).truncate().tooltip(text).child(text));
+    };
+    const rows = [];
+    const add = (done) => {
+      for (const g of groups) {
+        const tasks = g.tasks.filter((task) => (task.status === "done") === done);
+        if (!tasks.length) continue;
+        if (groups.length > 1) rows.push(middle().child(div().min_w(0).truncate().tooltip(g.name).child(g.name)));
+        rows.push(...tasks.map((task) => row(task, g.key)));
+      }
+    };
+    if (x.status !== "complete") add(false);
+    const done = groups.reduce((n, g) => n + g.tasks.filter((task) => task.status === "done").length, 0);
+    if (done) {
+      rows.push(middle().id(`home-work-done-${x.id}`).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => {
+        this.keepBottom(cx);
+        if (this.finished.has(x.id)) this.finished.delete(x.id); else this.finished.add(x.id);
+        cx.notify();
+      }).child(`${done} ${done === 1 ? "task" : "tasks"} done`));
+      if (this.finished.has(x.id)) add(true);
+    }
+    return rows;
   }
 
   // The buttons that change an issue sit at the top, away from Send. A decision waits until the text box is empty.
