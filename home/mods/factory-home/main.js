@@ -15,6 +15,17 @@ const agentOf = (task) => (task.status === "review" ? task.reviewer : task.statu
 const isStuck = (agent) => ["blocked", "error"].includes(agent?.status);
 const isOpen = (task) => !task.archived && task.status !== "done";
 
+function plain(text) {
+  const code = [];
+  text = text.replace(/(`+)([\s\S]*?)\1/g, (_all, _ticks, words) => `\0${code.push(words) - 1}\0`)
+    .replace(/^\s{0,3}#{1,6}\s+(.+?)(?:\s+#+\s*)?$/gm, "$1")
+    .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, "")
+    .replace(/!?\[([^\]\n]+)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])/g, "$1").replace(/\s+/g, " ");
+  let before;
+  do { before = text; text = text.replace(/(?<![\w/\\])(\*\*|__|\*|_)(?=\S)(.+?\S|\S)\1(?![\w/\\])/g, "$2"); } while (text !== before);
+  return text.replace(/\0(\d+)\0/g, (_all, n) => code[n]).replace(/\s+/g, " ").trim();
+}
+
 function ago(ms) {
   const m = Math.floor((Date.now() - ms) / 60000);
   return m < 1 ? "now" : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m / 60)}h ago` : `${Math.floor(m / 1440)}d ago`;
@@ -398,7 +409,7 @@ export default class FactoryHome extends View {
   caller(t, x) {
     return this.line(t, `home-chat-${x.id}`, (_e, cx) => this.show(x.id, cx)).child(this.dot(t, t.accent)).child(this.mark(t, x.project))
       .child(div().flex_none().text_color(t.foreground).child(x.name))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(titleOf(x.asks ? x.manager.question.text : x.thread.at(-1).text)));
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(plain(wordsIn(x.asks ? x.manager.question.text : x.thread.at(-1).text))));
   }
 
   // A command an agent waits to have allowed. Allow and Deny answer exactly what is shown, or nothing.

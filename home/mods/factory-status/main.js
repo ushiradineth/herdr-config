@@ -11,6 +11,17 @@ import { ACCENTS, withAccent } from "./lib/accent.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 
+function plain(text) {
+  const code = [];
+  text = text.replace(/(`+)([\s\S]*?)\1/g, (_all, _ticks, words) => `\0${code.push(words) - 1}\0`)
+    .replace(/^\s{0,3}#{1,6}\s+(.+?)(?:\s+#+\s*)?$/gm, "$1")
+    .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, "")
+    .replace(/!?\[([^\]\n]+)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])/g, "$1").replace(/\s+/g, " ");
+  let before;
+  do { before = text; text = text.replace(/(?<![\w/\\])(\*\*|__|\*|_)(?=\S)(.+?\S|\S)\1(?![\w/\\])/g, "$2"); } while (text !== before);
+  return text.replace(/\0(\d+)\0/g, (_all, n) => code[n]).replace(/\s+/g, " ").trim();
+}
+
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -172,12 +183,12 @@ export default class FactoryStatus extends View {
       for (const answer of page?.chat ?? []) {
         if (answer.by !== "jiyu" || answer.at <= (asked["chat/jiyu"] ?? 0)) continue;
         setShared("factory.asked", { ...shared("factory.asked"), "chat/jiyu": answer.at });
-        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: answer.text.slice(0, 200), action: { name: "factory-status.home" } });
+        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: plain(answer.text).slice(0, 200), action: { name: "factory-status.home" } });
       }
       for (const q of questions) {
         if (asked[q.key] === q.at) continue;
         setShared("factory.asked", { ...shared("factory.asked"), [q.key]: q.at });
-        notify({ title: q.title ?? `${q.who} has a question`, body: q.text.slice(0, 200), level: "warning", action: { name: "factory-status.home" } });
+        notify({ title: plain(q.title ?? `${q.who} has a question`), body: plain(q.text).slice(0, 200), level: "warning", action: { name: "factory-status.home" } });
       }
       cx.notify();
     });

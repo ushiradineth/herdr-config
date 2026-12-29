@@ -1056,12 +1056,16 @@ function sendNews(terminal, person = true) {
     const text = `${NEWS} the person writes:\n${mail.messages.map((m) => m.text).join("\n\n")}\n\nAnswer them there: ${SELF} home say "..."`;
     let sent = false;
     try {
-      const result = exec("hc", ["send", terminal, text]);
+      // Empty is explicit: removing it lets hc fall back to the calling process.
+      const result = exec("hc", ["send", terminal, text], { env: { ...process.env, HC_TERMINAL_ID: "" } });
       sent = result.code === 0;
       if (sent) {
-        const { turn } = JSON.parse(result.out);
+        const { turn, started } = JSON.parse(result.out);
         changeHome((home) => {
-          if (home.on === mail.on && home.chat.at(-1)?.by === "person") { home.on = "jiyu"; home.chatTurn = { terminal, turn }; }
+          if (home.on === mail.on && home.chat.at(-1)?.by === "person") {
+            home.on = started === true ? "jiyu" : null;
+            home.chatTurn = started === true ? { terminal, turn } : null;
+          }
         });
       }
       return sent;
@@ -1076,7 +1080,8 @@ function sendNews(terminal, person = true) {
   }), list = rung.length ? waiting(loadHome()) : [];
   const parts = [...news];
   if (list.length) parts.push(`Waiting for you on Home:\n${list.map((x) => `- Issue ${x.id}${x.urgent ? ", urgent" : ""}: ${nameOf(x)}`).join("\n")}\nPick one when it fits, urgent first: ${SELF} home take <n>`);
-  if (!parts.length || exec("hc", ["send", terminal, `${NEWS}\n${parts.join("\n\n")}`]).code === 0) return true;
+  if (!parts.length) return false;
+  if (exec("hc", ["send", terminal, `${NEWS}\n${parts.join("\n\n")}`]).code === 0) return true;
   changeHome((home) => {
     home.news.unshift(...news);
     for (const x of home.issues) if (x.inbox && rung.includes(x.id)) x.inbox.rung = false;
@@ -1099,7 +1104,7 @@ function deliver(now) {
       }
       if (!hasMail() && loadHome().on !== "jiyu") break;
       if (!agent) return; // told when Jiyu starts
-      if (RESTING.has(wordOf(agent)) && sendNews(terminal)) continue;
+      if (RESTING.has(wordOf(agent)) && hasMail() && sendNews(terminal)) continue;
       sleep(2000);
       exec("hc", ["wait", "--timeout", "540", terminal]);
     }
