@@ -108,3 +108,27 @@ The layout started as [realtonypark/herdr-factory](https://github.com/realtonypa
 `factory` also tells the caller by its parent processes. When that disagrees with `HC_TERMINAL_ID`,
 or can't be told, one line goes to `log.jsonl` in `~/.local/state/factory-callers`: the last 1000,
 command names only. It is log only: `wouldRefuse` changes nothing.
+
+## Team repositories
+
+`factory uploads --base dev --pattern '^ABC-[0-9]+$' --message '^ABC-[0-9]+: '` (the person or Jiyu)
+makes a project upload reviewed work to a branch on `origin`; nothing merges here. `factory uploads`
+shows the rules. `--none` turns them off, restores push addresses and drops the branch and base of
+unfinished tasks. Every repository, attached ones too, must be a direct clone in `projectsDir` with
+its own `.git` and linked worktrees only under the project's `workspacesDir` folder. Their push
+addresses are disabled and factory skips their hooks. These are accident guards, not a security
+boundary.
+
+Each task has one branch, the only one it can push:
+
+1. `factory add abc-12 --branch ABC-12 ...`: it must match the pattern and not be the base.
+   `factory edit` can change it until the task starts.
+2. `factory start` uses the branch if this project uploaded it and nobody moved it since, or else
+   the fetched base. It refuses a branch of that name that isn't ours.
+3. After review the manager runs `factory ask` with task, branch, message and summary. After the
+   person's yes, Jiyu runs `factory upload abc-12 --message "ABC-12: add search"` (`--dry`
+   previews): one commit with your Git identity, without `.factory-report.md`.
+
+If an upload conflicts with an earlier upload of the branch, run
+`factory add <new task> --branch <same>`; if it conflicts with the base, `factory sync <task>`. A
+task from before uploads were on has no branch: add it again.

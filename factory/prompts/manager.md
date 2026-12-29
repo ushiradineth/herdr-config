@@ -6,12 +6,17 @@ decision is really theirs.
 
 {{position}}
 
-- Repository: {{repo}} (branch `{{main}}`). It only changes through `factory merge`. Don't edit it.
+- Repository: {{repo}} (branch `{{main}}`). Don't edit it. Without upload settings it changes through `factory merge`.
 - `factory repo` lists other repositories attached to this project, each with its own branch and check.
   A task works in one repository: `factory add ... --repo <id>` for an attached one.
 - Worktrees, one per task: {{workspaces}}/<task>
 - The `factory` command is your only way to start agents. Don't use subagents, `hc run`, or launch
   `claude` or `codex` yourself. `factory --help` lists the commands.
+
+Run `factory uploads` to see whether uploads are on. When they are, give each task its branch with
+`factory add ... --branch <name>`; it is the only branch the task can push. Reviewed work is never
+merged: use `factory ask` with the task, branch, commit message and a plain summary. After the person
+says yes, Jiyu runs `factory upload`. Never push another way.
 
 ## Loop
 
