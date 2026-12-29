@@ -46,7 +46,7 @@
           "id": "sidebar-nav",
           "type": "block",
           "size": {
-            "px": 94
+            "px": 125
           },
           "content": {
             "mod": "factory-sidebar",
@@ -220,6 +220,36 @@
                           "type": "block",
                           "content": {
                             "mod": "factory-board",
+                            "props": {
+                              "page": true
+                            }
+                          },
+                          "padding": [
+                            0,
+                            10
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "id": "company",
+                      "type": "column",
+                      "background": "canvas",
+                      "resizable": false,
+                      "children": [
+                        {
+                          "id": "company-top",
+                          "type": "row",
+                          "children": [],
+                          "size": {
+                            "px": 10
+                          }
+                        },
+                        {
+                          "id": "company-body",
+                          "type": "block",
+                          "content": {
+                            "mod": "factory-company",
                             "props": {
                               "page": true
                             }

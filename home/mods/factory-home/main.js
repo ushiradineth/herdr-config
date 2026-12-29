@@ -4,8 +4,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
-import { checking, exec, focused, home, panes, run, shared, terminals, theme, watchFolder } from "herdr";
-import { showAgent } from "./where.js";
+import { checking, exec, focused, home, panes, run, setShared, shared, terminals, theme, watchFolder } from "herdr";
+import { centerShows, showAgent } from "./where.js";
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -493,6 +493,20 @@ export default class FactoryHome extends View {
     if (typeof id === "string") cx.timer.after(300, () => this.markRead());
   }
 
+  // A chat another page asked for (shared "factory.chat"), opened once this pane is on screen with its data.
+  // Not from render itself, and not while another page hides Home: it isn't arranged yet then.
+  openAsked(cx) {
+    if (this.asking || !shared("factory.chat") || !this.page || !this.projects || centerShows() !== "work" || this.pane()?.tab !== focused()?.tab) return;
+    this.asking = true;
+    cx.timer.after(0, (cx) => {
+      const asked = shared("factory.chat");
+      this.asking = false;
+      this.full = null;
+      setShared("factory.chat", null);
+      this.show(this.chatWith(asked) ? asked : null, cx);
+    });
+  }
+
   // Buttons that act on one thing, as one control. Each is what `button` takes.
   group(t, buttons) {
     return h_flex().flex_none().rounded(7).border_1().border_color(t.input).bg(t.raised).children(buttons.map(([id, text, onClick, options], i) =>
@@ -657,7 +671,8 @@ export default class FactoryHome extends View {
       .child(this.mark(t, p)).child(div().min_w(0).truncate().child(p.project)));
   }
 
-  render() {
+  render(cx) {
+    this.openAsked(cx);
     const t = theme();
     const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);

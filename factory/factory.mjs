@@ -577,6 +577,8 @@ function sectorOf(id) {
   const known = Object.keys(config.sectors);
   return known.includes(id ?? known[0]) ? id ?? known[0] : refuse(`No sector "${id}". There is: ${known.join(", ")}.`);
 }
+// The sector a project is under: one that was taken out of the configuration counts as the first.
+const sectorIn = (state) => (Object.keys(config.sectors).includes(state.sector) ? state.sector : sectorOf());
 commands.sector = ({ values, positionals: [id] }) => {
   if (!id) refuse(`Usage: ${SELF} sector <${Object.keys(config.sectors).join("|")}> --project p`);
   const project = currentProject(values.project), sector = sectorOf(id);
@@ -1464,6 +1466,44 @@ function logCaller(command, args) {
   } catch {}
 }
 
+// A task's title without its kind of commit: "feat(voice): mood" → "Mood".
+const inWords = (title) => {
+  const s = title.replace(/^[a-z]+(\([^)]*\))?!?:\s*/, "");
+  return s ? s[0].toUpperCase() + s.slice(1) : title;
+};
+// A terminal's title without its spinner or mark; null when it only names a folder.
+const titleWords = (title) => {
+  const s = (title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, "").trim();
+  return s && !/^[~/]|^[A-Za-z]:\\/.test(s) ? s : null;
+};
+// Adds each one's sector, what it is on and since when, for the Company page. Not in identities(): the
+// caller log runs that on many commands.
+function forCompany(all, live) {
+  const states = new Map(projects().map(load).map((s) => [s.project, s])), home = loadHome();
+  const issueName = (id) => {
+    const issue = home.issues.find((x) => x.id === id);
+    return issue ? nameOf(issue) : null;
+  };
+  for (const x of all) {
+    const state = states.get(x.project), [, id] = x.name.split("/");
+    let t = x.state === "not running" ? undefined : live.get(x.terminal);
+    // `hc ls` has neither the title nor the time of the last change. One that fails leaves them unknown.
+    if (t && t.status_ms === undefined) try { t = JSON.parse(exec("hc", ["get", "--json", x.terminal], { timeout: 100 }).out); } catch {}
+    let on = null;
+    if (x.role === "manager") {
+      const at = (state.handed ?? []).filter((h) => h.manager === id && h.taken && !h.hold && !h.done).sort((a, b) => a.taken - b.taken).at(-1);
+      on = (at && issueName(at.issue)) ?? titleWords(t?.title);
+    } else if (x.role === "assistant") on = issueName(home.on);
+    else if (x.role === "session") on = titleWords(t?.title);
+    else if (state) {
+      const task = state.tasks.find((task) => task.id === id);
+      on = task ? inWords(task.title) : null;
+    }
+    Object.assign(x, { sector: state ? sectorIn(state) : null, on, since: t?.status_ms ?? null });
+  }
+  return all;
+}
+
 commands.who = ({ values, positionals: [terminal] }) => {
   if (!terminal) {
     const hidden = new Set();
@@ -1471,13 +1511,14 @@ commands.who = ({ values, positionals: [terminal] }) => {
       hidden.add(`${s.project}/${t.id}`);
       hidden.add(`${s.project}/${t.id}/review`);
     }
-    const all = identities().filter((x) => x.state !== "not running" || !hidden.has(x.name));
-    if (values.json) return say(JSON.stringify(all, null, 2));
+    const live = liveTerminals(), all = identities(live).filter((x) => x.state !== "not running" || !hidden.has(x.name));
+    if (values.json) return say(JSON.stringify(forCompany(all, live), null, 2));
     const shown = new Set();
     const show = (x, depth) => {
       if (shown.has(x.name)) return;
       shown.add(x.name);
-      say(`${"  ".repeat(depth)}${[x.name, x.title ?? x.role, x.model, x.terminal, x.state, x.notFromFactory && "not from factory"].filter(Boolean).join(" | ")}`);
+      const sector = x.role === "manager" && config.sectors[sectorIn(load(x.project))];
+      say(`${"  ".repeat(depth)}${[x.name, x.title ?? x.role, sector, x.model, x.terminal, x.state, x.notFromFactory && "not from factory"].filter(Boolean).join(" | ")}`);
       for (const child of all.filter((child) => child.above === x.name)) show(child, depth + 1);
     };
     show(all[0], 0);
