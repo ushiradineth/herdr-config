@@ -1,15 +1,27 @@
-{config, ...}: let
-  dir = "${config.home.homeDirectory}/nix-config/modules/home-manager/darwin/herdr";
+{
+  config,
+  lib,
+  ...
+}: let
+  cfg = config.programs.herdr-config;
   link = path: {
-    source = config.lib.file.mkOutOfStoreSymlink "${dir}/${path}";
+    source = config.lib.file.mkOutOfStoreSymlink "${cfg.checkout}/${path}";
     force = true;
   };
 in {
-  # Herdr reloads its config on every save and writes to it, so it uses the checkout itself.
-  # The whole folder is linked: Herdr misses edits inside mods that are linked one by one.
-  xdg.configFile."herdr-app" = link "home";
+  options.programs.herdr-config = {
+    enable = lib.mkEnableOption "the Herdr configuration checkout";
+    checkout = lib.mkOption {
+      type = lib.types.str;
+      default = "${config.home.homeDirectory}/herdr-config";
+      description = "Absolute path to the writable Herdr configuration checkout.";
+    };
+  };
 
-  # The factory command: a manager agent per project, with workers in git worktrees.
-  xdg.configFile."factory" = link "factory";
-  home.file.".local/bin/factory" = link "factory/factory.mjs";
+  # Herdr writes here and reloads edits; link the whole writable checkout directories.
+  config = lib.mkIf cfg.enable {
+    xdg.configFile."herdr-app" = link "home";
+    xdg.configFile."factory" = link "factory";
+    home.file.".local/bin/factory" = link "factory/factory.mjs";
+  };
 }

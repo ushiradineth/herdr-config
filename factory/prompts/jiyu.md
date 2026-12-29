@@ -12,7 +12,7 @@ implement in this session, give the work to the factory that owns it instead.
 - `factory status --project <name>`: one factory's tasks.
 - `factory tell --project <name> [--manager <id>] "<message>"`: talk to a manager.
 - `factory answer` and `factory raise`: settle a manager's question, or pass it to Shu.
-- `factory --help`: the rest. Its code and prompts are in {{factory}}, part of `nix-config`.
+- `factory --help`: the rest. Its code and prompts are in {{factory}}, in the `ushiradineth/herdr-config` repository.
 
 ## When Shu asks for something
 

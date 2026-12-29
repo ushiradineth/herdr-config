@@ -1,15 +1,92 @@
-# Herdr
+# Herdr configuration
 
-- `home/` is `~/.config/herdr-app`: the `herdr-factory` layout, its `factory-*` mods, theme, keys
-  and settings. Edits show in the app at once, without a rebuild. Herdr writes its own files here
-  too; `home/.gitignore` keeps them out of git.
-- `factory/` is the `factory` command, its roles (`config.json`) and its prompts.
+[ushiradineth/herdr-config](https://github.com/ushiradineth/herdr-config) contains a Herdr layout,
+mods and the `factory` command for managing project agents in Herdr terminals.
 
-After changing a mod, run `herdr-app check ~/.config/herdr-app/mods/<mod>`. `where.js` is copied
-into seven mods, because a mod can't import another's files: change every copy together.
+- `home/`: the `herdr-factory` layout, `factory-*` mods, theme, keys and settings.
+- `factory/`: the command, its configuration and agent prompts.
+- `default.nix`: the Home Manager module exported by this flake.
+
+## Home Manager
+
+Clone this repository to `~/herdr-config`. Add the flake to the owner's configuration:
+
+```nix
+inputs.herdr-config.url = "github:ushiradineth/herdr-config";
+```
+
+Import and enable its module in Home Manager:
+
+```nix
+{
+  imports = [ inputs.herdr-config.homeManagerModules.default ];
+  programs.herdr-config.enable = true;
+  # Optional: an absolute path to a different checkout.
+  # programs.herdr-config.checkout = "${config.home.homeDirectory}/herdr-config";
+}
+```
+
+Activation links `~/.config/herdr-app` to `<checkout>/home`, `~/.config/factory` to
+`<checkout>/factory`, and `~/.local/bin/factory` to `<checkout>/factory/factory.mjs`. These are
+forced links to the writable checkout, outside the Nix store. Herdr writes into this folder and
+reloads edits immediately. Once linked, editing a mod changes the running app without rebuilding.
+The module is disabled by default.
+
+The module only creates links; install Herdr and Node.js separately and put `~/.local/bin` on
+`PATH`. Jiyu works in `~/jiyu`. Moving an existing Jiyu session to that folder is a separate
+migration. Factory state remains in `~/.local/state/factory`, so sessions using older copies of the
+command share the same state format.
+
+## Local configuration
+
+This repository is public. Keep personal paths, sectors and other personal values in the optional,
+ignored `factory/config.local.json`, next to `config.json`. For example:
+
+```json
+{
+  "maxWorkers": 2,
+  "roles": { "manager": { "effort": "high" } },
+  "sectors": { "projects": "Projects" }
+}
+```
+
+Objects merge recursively by key. `sectors` replaces the whole object, preserving the local order;
+it must contain at least one entry. A stored sector absent from the configuration appears under the
+first configured sector. `factory config` prints the merged configuration as JSON; the board and
+status mods use that command too. An invalid local file stops the command with an error naming it.
+`FACTORY_CONFIG` selects another base configuration; its local file is read from the same directory.
+
+The root `.gitignore` allows named root files, `licenses/`, `home/`, and only `config.json`,
+`factory.mjs` and `prompts/` inside `factory/`. Add a root allow rule for a new root file or a new
+entry directly in `factory/`. `home/.gitignore` controls `home/`, including files in our mods and
+layouts. Unknown files directly in `home/`, `home/data/` and local configuration stay ignored.
+
+## Checks and mod development
+
+Run the repository checks with:
+
+```sh
+nix flake check
+```
+
+Checks cover Nix formatting and linting, Markdown/JSON/YAML formatting, spelling, JavaScript syntax
+for every `.mjs` and mod `main.js`, and JSON validity. Both `aarch64-darwin` and `x86_64-linux` have
+check outputs; each host runs its native checks. `nix fmt` formats Nix and Markdown/JSON/YAML.
+Formatting and spelling leave `home/` and `factory/` alone because Herdr rewrites configuration
+files and mods keep their own style. Syntax and JSON checks still cover them.
+
+After changing a mod, run Herdr's checker from `home/`:
+
+```sh
+cd home
+herdr-app check mods/factory-board
+```
+
+Use the name of each changed mod. Herdr may generate ignored support files. `where.js` is copied
+into several mods because a mod cannot import another mod's files: change matching copies together.
 
 The layout started as [realtonypark/herdr-factory](https://github.com/realtonypark/herdr-factory)
-(MIT, see `licenses/`).
+(MIT, see `licenses/`). Icon attribution is in `home/program-icons/LICENSES.md`.
 
 ## Usage limits
 
@@ -19,7 +96,7 @@ The layout started as [realtonypark/herdr-factory](https://github.com/realtonypa
   `~/.local/state/factory-limits`, beside the state folder, because the `home/` mods watch that one
   recursively and would reload at each write.
 - Codex's reading comes from its own session logs, so it is only as new as the last Codex run on
-  this Mac.
+  this machine.
 - A reading at or past a line blocks until its window resets, however old. One below a line shows as
   unknown after 30 minutes and blocks nothing.
 - A cut-off is read from the agent's own session log. A refused request leaves a rate-limit error
