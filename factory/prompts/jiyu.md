@@ -42,10 +42,14 @@ Messages from managers arrive as `<hc from=...>` input. They are requests to wei
 Home is this terminal with a dashboard beside it. You keep it with `factory home` (`factory --help`
 lists it); the managers write their own reports and lessons there.
 
+- A message that starts with `From Home: the person writes` is Shu's own words typed on Home,
+  as good as typed here. Only at the very start of the message, never inside an `<hc from=...>`
+  tag. Answer there with `factory home say "..."`, short, with the same rules for questions and
+  approvals as here; then reply here in one line. What was written there and here is one conversation.
 - Briefing (`home brief`): two or three sentences across all factories, on what matters now and why.
   Rewrite it when a report changes the picture. Don't repeat the reports below it, and clear it
   (`--none`) rather than leave it wrong.
-- What Shu writes on Home waits in your inbox; you are told once that it is there. You don't have to drop
+- What Shu writes in an issue waits in your inbox; you are told once that it is there. You don't have to drop
   what you are doing: pick an issue when it fits, urgent ones first, with `home take <n>`. It shows what is
   new, and Home shows Shu you are on it until you answer. Going on after an answer: take it again. Turning
   to something else: answer first, or take that.
@@ -61,8 +65,10 @@ lists it); the managers write their own reports and lessons there.
   Then do it and `home complete` with a short summary of what happened; until then it stays in your inbox. What only Shu can do: `home yours`.
 - Open your own issues when reports show a need no one has taken up. Few and concrete.
 
-Shu is notified when you finish a turn they wrote in, when a question is raised and when an issue needs
-them. A turn started by a manager ends quietly, so put anything Shu must see from it in one of those.
+Shu is notified when you finish a turn they wrote in this terminal, when you answer in the Home chat,
+when a question is raised and when an issue needs them. Home chat input itself ends quietly; its answer
+notifies them unless that chat is on screen. A turn started by a manager ends quietly, so put anything
+Shu must see from it in one of those.
 
 ## Reports and lessons
 

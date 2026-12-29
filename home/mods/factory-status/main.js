@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused } from "herdr";
+import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window } from "herdr";
 import { here, track, docs, closeDoc, showTerminal, showAgent, leave } from "./where.js";
 import { prButton } from "./lib/remote.js";
 import { ACCENTS, withAccent } from "./lib/accent.js";
@@ -62,19 +62,20 @@ export default class FactoryStatus extends View {
     });
   }
 
-  // Home is Jiyu's own space: the terminal with the dashboard beside it. Starts Jiyu if needed.
+  // Home opens Jiyu's chat, with the dashboard beside it. Starts Jiyu if needed.
   openHome() {
+    setShared("factory.home.chat", true);
     const jiyu = shared("factory.status")?.jiyu?.terminal;
     if (jiyu && terminals().some((x) => x.address === jiyu && x.state === "live")) {
-      const pane = panes().find((p) => p.terminal === jiyu), zoomed = pane && panes().some((p) => p.tab === pane.tab && p.zoomed);
+      const pane = panes().find((p) => p.terminal === jiyu);
       showAgent(jiyu);
-      // An open conversation zooms the dashboard, and the zoom follows the focus. Home shows both.
-      if (zoomed) run("pane.zoom", { pane: pane.pane });
       // The dashboard comes back if someone closed it.
       if (pane && !panes().some((p) => p.tab === pane.tab && p.mod === "factory-home")) {
         run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
         run("pane.focus", { terminal: jiyu });
       }
+      const dashboard = panes().find((p) => p.tab === pane?.tab && p.mod === "factory-home");
+      if (dashboard && !dashboard.zoomed) run("pane.zoom", { pane: dashboard.pane });
       return;
     }
     if (this.startingJiyu) return;
@@ -167,6 +168,13 @@ export default class FactoryStatus extends View {
       const next = { models, waits, logos, sectors, sector, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
       if (JSON.stringify(next) !== JSON.stringify(shared("factory.status"))) setShared("factory.status", next);
       const asked = shared("factory.asked") ?? {};
+      const view = shared("factory.home.view"), dashboard = panes().find((p) => p.pane === view?.pane);
+      const showingChat = view?.chat && dashboard?.tab === focused()?.tab && (dashboard?.zoomed || panes().filter((p) => p.tab === dashboard?.tab).length === 1) && window()?.active;
+      for (const answer of page?.chat ?? []) {
+        if (answer.by !== "jiyu" || answer.at <= (asked["chat/jiyu"] ?? 0)) continue;
+        setShared("factory.asked", { ...shared("factory.asked"), "chat/jiyu": answer.at });
+        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: answer.text.slice(0, 200), action: { name: "factory-status.home" } });
+      }
       for (const q of questions) {
         if (asked[q.key] === q.at) continue;
         setShared("factory.asked", { ...shared("factory.asked"), [q.key]: q.at });

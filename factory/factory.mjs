@@ -996,6 +996,7 @@ commands.jiyu = ({ values, positionals: [word] }) => {
   if (!values.background) must("herdr-app", ["do", "pane.focus", "--terminal", made.terminal]);
   // The conversation gets the wider half. Herdr only resizes panes on screen, so this may fail.
   if (panes) exec("herdr-app", ["do", "pane.resize", JSON.stringify({ direction: "right", pane: panes.pane, px: 150 })]);
+  if (panes) must("herdr-app", ["do", "pane.zoom", JSON.stringify({ pane: panes.beside })]);
   say(`Jiyu ${outcome} in ${made.terminal}.`);
 };
 function runJiyu() {
@@ -1018,7 +1019,7 @@ const homeFile = () => path.join(STATE, "home.json");
 function loadHome() {
   let saved = {};
   try { saved = JSON.parse(fs.readFileSync(homeFile(), "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; }
-  return { briefing: null, issues: [], news: [], lessons: [], sections: Object.keys(SECTIONS), titles: {}, seen: null, picture: null, ...saved };
+  return { briefing: null, issues: [], chat: [], mail: [], news: [], lessons: [], sections: Object.keys(SECTIONS), titles: {}, seen: null, picture: null, ...saved };
 }
 const changeHome = (fn) => withLock("", () => {
   const state = loadHome(), result = fn(state), tmp = `${homeFile()}.${process.pid}`;
@@ -1042,8 +1043,20 @@ const NEWS = "From Home:"; // starts what this program types itself, so `heard` 
 // It rings no more unless something new comes in; `overview` lists it, which Jiyu runs at every start.
 const toJiyu = (issue, from = issue.thread.length) => { if (!issue.inbox || issue.inbox.taken) issue.inbox = { at: Date.now(), from }; issue.inbox.rung = false; };
 const waiting = (home) => home.issues.filter((x) => x.inbox && x.status !== "archived").sort((a, b) => Boolean(b.urgent) - Boolean(a.urgent) || a.inbox.at - b.inbox.at);
-const hasMail = () => { const home = loadHome(); return home.news.length > 0 || waiting(home).some((x) => !x.inbox.rung); };
-function sendNews(terminal) {
+const hasMail = () => { const home = loadHome(); return home.mail.length > 0 || home.news.length > 0 || waiting(home).some((x) => !x.inbox.rung); };
+function sendNews(terminal, person = true) {
+  const mail = changeHome((home) => {
+    if (!person || !home.mail.length) return null;
+    const messages = home.mail.splice(0), on = home.on;
+    home.on = "jiyu";
+    return { messages, on };
+  });
+  if (mail) {
+    const text = `${NEWS} the person writes:\n${mail.messages.map((m) => m.text).join("\n\n")}\n\nAnswer them there: ${SELF} home say "..."`;
+    let sent = false;
+    try { sent = exec("hc", ["send", terminal, text]).code === 0; return sent; }
+    finally { if (!sent) changeHome((home) => { home.mail.unshift(...mail.messages); if (home.on === "jiyu") home.on = mail.on ?? null; }); }
+  }
   const { news, rung } = changeHome((home) => {
     const list = waiting(home), rung = list.filter((x) => !x.inbox.rung).map((x) => x.id), news = home.news.splice(0);
     for (const x of list) x.inbox.rung = true;
@@ -1060,7 +1073,7 @@ function sendNews(terminal) {
 }
 function deliver(now) {
   const lock = path.join(STATE, "deliver.lock"), up = jiyuTerminal();
-  if (now && up && sendNews(up)) return; // else it waits like the rest
+  if (now && up) sendNews(up, RESTING.has(wordOf(liveTerminals().get(up))));
   let pid = 0;
   try { pid = Number(fs.readFileSync(lock, "utf8")); } catch {}
   // One waits already, for all news. By name: after a crash the number may belong to another program.
@@ -1111,8 +1124,8 @@ const IMAGES = path.join(STATE, "images");
 function dropImages() {
   let names = [];
   try { names = fs.readdirSync(IMAGES); } catch { return; }
-  const { issues } = loadHome(), said = (away) => JSON.stringify(issues.filter((x) => (x.status === "archived") === away));
-  const shown = said(false) + JSON.stringify(projects().map((p) => load(p).chat ?? [])), gone = said(true);
+  const { issues, chat, mail } = loadHome(), said = (away) => JSON.stringify(issues.filter((x) => (x.status === "archived") === away));
+  const shown = said(false) + JSON.stringify([chat, mail, ...projects().map((p) => load(p).chat ?? [])]), gone = said(true);
   for (const file of names.map((name) => path.join(IMAGES, name))) {
     if (!shown.includes(file) && (gone.includes(file) || Date.now() - fs.statSync(file).mtimeMs > 86400000)) fs.rmSync(file, { force: true });
   }
@@ -1198,6 +1211,13 @@ function rejectIssue(id) {
   say(`Issue ${id} is rejected.${told}`);
 }
 const HOME = {
+  say: (home, words) => {
+    const by = isJiyu() ? "jiyu" : "person", text = short(words.join(" "), by === "jiyu" ? 2000 : 5000, "A message");
+    const message = { by, text, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
+    home.chat = [...home.chat, message].slice(-200);
+    if (by === "person") { home.mail.push(message); return { ring: true }; }
+    if (home.on === "jiyu") home.on = null;
+  },
   brief: (home, words, { none }) => { home.briefing = none ? null : { text: short(words.join(" "), 600, "A briefing"), at: Date.now() }; },
   issue: (home, words, { due }) => {
     const id = Math.max(0, ...home.issues.map((x) => x.id)) + 1, by = isJiyu() ? "jiyu" : "person", text = short(words.join(" "), by === "person" ? 5000 : 600, "An issue");
@@ -2341,6 +2361,7 @@ Used by Jiyu
   allow|deny <terminal> <key>     the person's answer to it
   raise --project p [text]        pass a manager's question to the person
   home                            what the dashboard beside Jiyu holds, as JSON
+  home say <text>                 chat with Jiyu on Home
   home brief <text> | --none      the briefing: a few lines of Markdown
   home issue <text> [--due "2027-01-31 09:00"]
                                   open an issue
