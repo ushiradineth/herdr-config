@@ -1113,8 +1113,9 @@ function dropImages() {
     if (!shown.includes(file) && (gone.includes(file) || Date.now() - fs.statSync(file).mtimeMs > 86400000)) fs.rmSync(file, { force: true });
   }
 }
-// The first line of an issue in words, for a line about it.
-const nameOf = (issue) => (issue.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture").slice(0, 80);
+// The whole first line of an issue in words. nameOf cuts it to 80 characters for lines of text.
+const fullNameOf = (issue) => issue.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture";
+const nameOf = (issue) => fullNameOf(issue).slice(0, 80);
 // Jiyu answers what the person last said, not what they said before it.
 const expectRead = (issue) => { if (isJiyu() && issue.inbox && !issue.inbox.taken) refuse(`Issue ${issue.id} has something new from the person. Read it first: ${SELF} home take ${issue.id}`); };
 const leave = (home, issue) => { if (home.on === issue.id) home.on = null; };
@@ -1485,7 +1486,7 @@ function forCompany(all, live) {
   const states = new Map(projects().map(load).map((s) => [s.project, s])), home = loadHome();
   const issueName = (id) => {
     const issue = home.issues.find((x) => x.id === id);
-    return issue ? nameOf(issue) : null;
+    return issue ? fullNameOf(issue) : null;
   };
   for (const x of all) {
     const state = states.get(x.project), [, id] = x.name.split("/");
