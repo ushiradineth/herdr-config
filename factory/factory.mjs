@@ -769,14 +769,20 @@ function uploadClone(from, repo, base) {
     throw e;
   }
 }
-function blockPush(repo) {
+function pushRecord(repo) {
   const remotes = {};
   git(repo, "remote", "get-url", "origin");
   for (const remote of git(repo, "remote").split("\n").filter(Boolean)) {
     remotes[remote] = exec("git", ["-C", repo, "config", "--get-all", `remote.${remote}.pushurl`]).out.split("\n").filter(Boolean);
-    git(repo, "config", "--replace-all", `remote.${remote}.pushurl`, PUSH_OFF);
   }
   return { remotes, branches: {} };
+}
+function blockPush(repo, record = pushRecord(repo)) {
+  for (const remote of Object.keys(record.remotes)) {
+    const urls = exec("git", ["-C", repo, "config", "--get-all", `remote.${remote}.pushurl`]).out;
+    if (urls !== PUSH_OFF) git(repo, "config", "--replace-all", `remote.${remote}.pushurl`, PUSH_OFF);
+  }
+  return record;
 }
 function restorePush(repo, record) {
   for (const [remote, urls] of Object.entries(record.remotes)) {
@@ -802,10 +808,12 @@ function finishSwitch(project) {
     if (plan.record) restorePush(plan.backup ?? plan.old, plan.record);
     say(`${plan.backup ?? plan.old} isn't used any more. Factory uses ${plan.repo}.`);
   }
+  for (const [repo, record] of Object.entries(change.state.uploads.repositories)) blockPush(repo, record);
   fs.unlinkSync(file);
   return change.plans.some((p) => !p.id);
 }
 function keepCommits(state, at, repo) {
+  copyObjects(at.repo, repo);
   const refs = git(at.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/factory/").split("\n").filter(Boolean).map((l) => l.split(" "));
   const commits = state.tasks.filter((t) => (t.repo ?? null) === (at.id ?? null)).flatMap((t) => [t.reviewed, t.base]).filter(Boolean);
   commits.push(...Object.values(state.uploads?.repositories?.[at.repo]?.branches ?? {}));
@@ -842,7 +850,7 @@ function switchClones(state, selections, policy) {
   const mainChanged = plans.some((p) => !p.id), affected = state.tasks.filter((t) => plans.some((p) => (p.id ?? null) === (t.repo ?? null)));
   const terminals = [...(mainChanged ? managersOf(state).map((m) => m.terminal) : []), ...affected.flatMap((t) => [t.terminal, t.reviewer])].filter(Boolean);
   terminals.forEach(kill);
-  // Agents may have committed while the clones were being built. Copy their final refs and index.
+  // Agents may have written objects while the clones were being built. Copy their final objects, refs and index.
   for (const plan of plans) {
     const at = plan.id ? homeOf(state, plan.id) : state;
     keepCommits(state, at, plan.build);
@@ -862,6 +870,7 @@ function switchClones(state, selections, policy) {
     repositories[plan.repo] = { ...plan.push, branches: plan.record?.branches ?? {} };
     Object.assign(at, { repo: plan.repo, from: plan.from, main: policy.base });
   }
+  for (const at of [state, ...(state.repos ?? [])]) repositories[at.repo] ??= pushRecord(at.repo);
   state.uploads = { ...policy, repositories };
   state.updated = Date.now();
   const file = switchFile(state.project);
@@ -1003,11 +1012,16 @@ function movedManager(manager, source, folder, notice) {
   return { ...manager, terminal: null, started: manager.started && resumable, notice };
 }
 
+function copyObjects(from, to) {
+  const objects = path.resolve(from, git(from, "rev-parse", "--git-common-dir"), "objects");
+  for (const entry of fs.readdirSync(objects)) {
+    if (entry !== "info") fs.cpSync(path.join(objects, entry), path.join(to, ".git/objects", entry), { recursive: true, force: false });
+  }
+}
+
 // The tree `to` gets: its own changes since `base` plus the project's. Objects are only added, never replaced.
 function mergedTree(from, to, main, base) {
-  for (const entry of fs.readdirSync(path.join(from, ".git/objects"))) {
-    if (entry !== "info") fs.cpSync(path.join(from, ".git/objects", entry), path.join(to, ".git/objects", entry), { recursive: true, force: false });
-  }
+  copyObjects(from, to);
   const theirs = git(from, "rev-parse", main), ours = git(to, "rev-parse", "HEAD");
   const related = exec("git", ["-C", to, "merge-base", ours, theirs]);
   const start = base ? exec("git", ["-C", to, "rev-parse", "-q", "--verify", `${base}^{commit}`]).out : related.out;
