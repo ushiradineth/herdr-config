@@ -996,7 +996,10 @@ commands.jiyu = ({ values, positionals: [word] }) => {
   if (!values.background) must("herdr-app", ["do", "pane.focus", "--terminal", made.terminal]);
   // The conversation gets the wider half. Herdr only resizes panes on screen, so this may fail.
   if (panes) exec("herdr-app", ["do", "pane.resize", JSON.stringify({ direction: "right", pane: panes.pane, px: 150 })]);
-  if (panes) must("herdr-app", ["do", "pane.zoom", JSON.stringify({ pane: panes.beside })]);
+  if (panes) {
+    const zoom = ["do", "pane.zoom", JSON.stringify({ pane: panes.beside })];
+    if (values.background) exec("herdr-app", zoom); else must("herdr-app", zoom);
+  }
   say(`Jiyu ${outcome} in ${made.terminal}.`);
 };
 function runJiyu() {
@@ -1047,15 +1050,24 @@ const hasMail = () => { const home = loadHome(); return home.mail.length > 0 || 
 function sendNews(terminal, person = true) {
   const mail = changeHome((home) => {
     if (!person || !home.mail.length) return null;
-    const messages = home.mail.splice(0), on = home.on;
-    home.on = "jiyu";
-    return { messages, on };
+    return { messages: home.mail.splice(0), on: home.on };
   });
   if (mail) {
     const text = `${NEWS} the person writes:\n${mail.messages.map((m) => m.text).join("\n\n")}\n\nAnswer them there: ${SELF} home say "..."`;
     let sent = false;
-    try { sent = exec("hc", ["send", terminal, text]).code === 0; return sent; }
-    finally { if (!sent) changeHome((home) => { home.mail.unshift(...mail.messages); if (home.on === "jiyu") home.on = mail.on ?? null; }); }
+    try {
+      const result = exec("hc", ["send", terminal, text]);
+      sent = result.code === 0;
+      if (sent) {
+        const { turn } = JSON.parse(result.out);
+        changeHome((home) => {
+          if (home.on === mail.on && home.chat.at(-1)?.by === "person") { home.on = "jiyu"; home.chatTurn = { terminal, turn }; }
+        });
+      }
+      return sent;
+    } finally {
+      if (!sent) changeHome((home) => { home.mail.unshift(...mail.messages); });
+    }
   }
   const { news, rung } = changeHome((home) => {
     const list = waiting(home), rung = list.filter((x) => !x.inbox.rung).map((x) => x.id), news = home.news.splice(0);
@@ -1080,10 +1092,14 @@ function deliver(now) {
   if (pid && exec("ps", ["-ww", "-o", "command=", "-p", String(pid)]).out.includes("jiyu deliver")) return;
   fs.writeFileSync(lock, String(process.pid));
   try {
-    while (hasMail()) {
-      const terminal = jiyuTerminal();
-      if (!terminal) return; // told when Jiyu starts
-      if (RESTING.has(wordOf(liveTerminals().get(terminal))) && sendNews(terminal)) continue;
+    while (hasMail() || loadHome().on === "jiyu") {
+      const live = liveTerminals(), terminal = loadJiyu()?.terminal, agent = live.get(terminal), home = loadHome(), thisTurn = home.chatTurn;
+      if (home.on === "jiyu" && (home.chatTurn?.terminal !== terminal || home.chatTurn?.turn !== agent?.turn || !agent)) {
+        changeHome((home) => { if (home.on === "jiyu" && home.chatTurn?.turn === thisTurn?.turn && home.chatTurn?.terminal === thisTurn?.terminal) home.on = null; });
+      }
+      if (!hasMail() && loadHome().on !== "jiyu") break;
+      if (!agent) return; // told when Jiyu starts
+      if (RESTING.has(wordOf(agent)) && sendNews(terminal)) continue;
       sleep(2000);
       exec("hc", ["wait", "--timeout", "540", terminal]);
     }

@@ -64,7 +64,6 @@ export default class FactoryStatus extends View {
 
   // Home opens Jiyu's chat, with the dashboard beside it. Starts Jiyu if needed.
   openHome() {
-    setShared("factory.home.chat", true);
     const jiyu = shared("factory.status")?.jiyu?.terminal;
     if (jiyu && terminals().some((x) => x.address === jiyu && x.state === "live")) {
       const pane = panes().find((p) => p.terminal === jiyu);
@@ -74,10 +73,10 @@ export default class FactoryStatus extends View {
         run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
         run("pane.focus", { terminal: jiyu });
       }
-      const dashboard = panes().find((p) => p.tab === pane?.tab && p.mod === "factory-home");
-      if (dashboard && !dashboard.zoomed) run("pane.zoom", { pane: dashboard.pane });
+      if (pane) setShared("factory.home.chat", { tab: pane.tab });
       return;
     }
+    setShared("factory.home.chat", null);
     if (this.startingJiyu) return;
     this.startingJiyu = true;
     exec(`${home()}/.local/bin/factory`, ["jiyu"], { timeout: 120000 })

@@ -108,11 +108,7 @@ export default class FactoryHome extends View {
       this.reload(cx);
     });
     cx.timer.every(30000, (cx) => this.reload(cx));
-    cx.timer.every(2000, (cx) => {
-      this.readPrompts(cx); this.markRead();
-      const request = shared("factory.home.chat");
-      if (request && this.pane()?.tab === focused()?.tab) { setShared("factory.home.chat", null); this.show("jiyu", cx); }
-    });
+    cx.timer.every(2000, (cx) => { this.readPrompts(cx); this.markRead(); });
     cx.spawn(async (cx) => {
       for (;;) {
         try { await watchFolder(`${home()}/.local/state/factory`); } catch { return; }
@@ -496,7 +492,7 @@ export default class FactoryHome extends View {
   // Jiyu took this issue and is working right now.
   isOn(x) {
     if (x.manager) return x.thread.at(-1)?.by === "person" && terminals().some((a) => a.address === x.manager.terminal && a.status === "working");
-    if (x.id === "jiyu") return this.page.on === "jiyu" && x.thread.at(-1)?.by === "person" && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
+    if (x.id === "jiyu") return this.page.on === "jiyu" && x.thread.at(-1)?.by === "person" && terminals().some((a) => a.address === this.page.chatTurn?.terminal && a.turn === this.page.chatTurn.turn && a.status === "working");
     return this.page.on === x.id && !x.hold && !x.summary && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
   }
 
@@ -545,6 +541,7 @@ export default class FactoryHome extends View {
   }
   show(id, cx) {
     const pane = this.pane();
+    if (shared("factory.home.chat")?.tab === pane?.tab) setShared("factory.home.chat", null);
     this.open = id ?? "jiyu";
     if (pane && !pane.zoomed) run("pane.zoom", { pane: pane.pane });
     this.replies.get(this.open)?.focus();
@@ -663,6 +660,7 @@ export default class FactoryHome extends View {
         .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `Open Jiyu's terminal: ${problem}` : jiyu ? "Open Jiyu's terminal" : "Open its terminal")
           .when(Boolean(problem), (el) => el.child(this.dot(t, t.blocked)))
           .child(this.button(t, "home-chat-terminal", jiyu ? "Open Jiyu's terminal" : "Open its terminal", () => {
+            if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
             if (jiyu && this.pane()?.zoomed) run("pane.zoom", { pane: this.pane().pane });
             if (terminal) showAgent(terminal);
           }, { icon: "terminal" })))
@@ -727,9 +725,11 @@ export default class FactoryHome extends View {
       .child(this.mark(t, p)).child(div().min_w(0).truncate().child(p.project)));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     if (!checking()) {
+      const request = shared("factory.home.chat");
+      if (request && request.tab === this.pane()?.tab) this.show("jiyu", cx);
       const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     }
