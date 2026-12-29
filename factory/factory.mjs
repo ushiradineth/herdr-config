@@ -3,7 +3,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -187,6 +187,67 @@ function settle(terminal, repo) {
   return "unconfirmed";
 }
 
+// ---- the fence: all of an OpenCode agent runs under one macOS sandbox profile. Its free model may
+// train on what it sees and its tools run without prompts. What isn't allowed here is refused.
+
+// The ports this person's programs listen on. OpenCode's own server takes a new one, after this.
+function listening() {
+  const r = exec("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fn"]);
+  const ports = [...new Set([...r.out.matchAll(/^n.*:(\d+)$/gm)].map((m) => m[1]))];
+  // lsof exits 1 and says nothing when there are none; anything else means the list can't be trusted.
+  if (r.code !== 0 && (r.code !== 1 || r.err)) refuse(`lsof failed: ${r.err || r.code}`);
+  return ports;
+}
+// tree: the worktree. gitDir: the repository's shared .git. own: the task's private folder.
+export function fenced({ tree, gitDir, own }, command) {
+  const home = path.join(own, "home"), tmp = path.join(own, "tmp");
+  const each = (filter, paths) => paths.map((p) => `(${filter} ${JSON.stringify(p)})`).join(" ");
+  const system = ["/nix", "/usr", "/bin", "/sbin", "/System", "/Library", "/opt", "/private/etc", "/private/var/db/timezone",
+    "/private/var/select", "/private/var/run/current-system", "/dev/fd"];
+  const readable = [tree, gitDir, own], writable = [tree, own];
+  const profile = `(version 1)
+(deny default)
+(allow process-fork process-exec)
+(allow signal (target same-sandbox))
+; Another process's start-up environment holds its tokens. "deny default" alone doesn't hide it.
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+; Sysctls by name, for the same reason.
+(allow sysctl-read ${each("sysctl-name-prefix", ["hw.", "machdep.cpu."])} ${each("sysctl-name", ["kern.argmax", "kern.hostname",
+    "kern.iossupportversion", "kern.maxfilesperproc", "kern.osproductversion", "kern.osrelease", "kern.ostype", "kern.osvariant_status",
+    "kern.osversion", "kern.secure_kernel", "kern.usrstack64", "kern.version", "sysctl.proc_translated", "sysctl.proc_native", "vm.loadavg"])})
+(allow mach-lookup ${each("global-name", ["com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership",
+    "com.apple.system.notification_center", "com.apple.system.logger", "com.apple.logd", "com.apple.bsd.dirhelper",
+    "com.apple.SystemConfiguration.configd", "com.apple.SystemConfiguration.DNSConfiguration", "com.apple.trustd.agent"])})
+(allow file-read-metadata ${each("path-ancestors", [...readable, "/private/var/run/current-system", "/private/var/db/timezone"])}
+  ${each("literal", ["/etc", "/var", "/tmp", "/run"])})
+(allow file-read* file-map-executable (literal "/") ${each("subpath", [...system, ...readable])})
+(deny file-read* (subpath "/Library/Keychains"))
+(allow file-read* file-write-data file-ioctl ${each("literal", ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/dtracehelper"])})
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl (literal "/dev/tty") (literal (param "TTY")) (literal "/dev/ptmx")
+  (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
+(allow file-write* ${each("subpath", writable)})
+(deny file-write-unlink (literal ${JSON.stringify(tree)}))
+; factory runs git on these files from outside the fence, and git runs what a repository's config
+; names. So no .git can be made or changed, not even in the private folder to be moved in later.
+(deny file-write* (regex #"/\\.[gG][iI][tT](/|$)"))
+; The model is on the internet. Unix sockets (hc, ssh agent, nix) stay shut, and so does every
+; server this Mac was already running. OpenCode's own is on a port it takes after this.
+(allow network-outbound (remote ip "*:*") (literal "/private/var/run/mDNSResponder"))
+(allow network-bind network-inbound (local ip "localhost:*"))
+${listening().map((port) => `(deny network-outbound (remote ip "localhost:${port}"))`).join("\n")}`;
+  const env = {
+    HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), XDG_DATA_HOME: path.join(home, ".local/share"),
+    XDG_STATE_HOME: path.join(home, ".local/state"), XDG_CACHE_HOME: path.join(home, ".cache"), TMPDIR: tmp,
+    PATH: [`/etc/profiles/per-user/${userInfo().username}/bin`, "/run/current-system/sw/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+    SHELL: "/bin/bash", TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8",
+    GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0",
+  };
+  return ["/bin/sh", "-c", `tty=$(/usr/bin/tty) || tty=/dev/null; exec /usr/bin/sandbox-exec -D TTY="$tty" -p "$0" /usr/bin/env -i "$@"`,
+    profile, ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...command];
+}
+
 function claudeSettings(project, extra = {}) {
   // Claude Code hands its status line the plan's limits; the shell keeps a failure here out of the session.
   const record = `${quote(path.join(HERE, "factory.mjs"))} limits record 2>/dev/null || true`;
@@ -199,27 +260,57 @@ function claudeSettings(project, extra = {}) {
 }
 // What runs a task: its role, with the model and effort set on the task itself if any.
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-function runsAs({ role: name, model, effort }) {
+// OpenCode also sells models. Its free ones may train on what they see.
+const noCost = (model) => (model.endsWith("-free") ? model : refuse(`opencode runs only models whose id ends in -free, not ${model}.`));
+// A role with "projects" works for those alone: a free model may train on the code it is given.
+const allowed = (role, project) => role?.projects === undefined || (Array.isArray(role.projects) && role.projects.includes(project));
+const expectAllowed = (name, project) => {
+  if (!allowed(config.roles[name], project)) refuse(`Role "${name}" is only for the projects its "projects" list in the configuration names, and ${project} isn't one. Use another role; the list is the person's to change.`);
+};
+function runsAs({ role: name, model, effort }, project) {
   const role = config.roles[name];
   if (!role || ["manager", "reviewer"].includes(name)) refuse(`Role "${name}" can't take tasks.`);
+  expectAllowed(name, project);
   if (model !== undefined) {
-    if (!/^[A-Za-z0-9][\w.:[\]-]*$/.test(model)) refuse(`Not a model name: ${model}`);
-    const maker = /^(claude|opus|sonnet|haiku|fable)/.test(model) ? "claude" : /^(gpt|codex|o\d)/.test(model) ? "codex" : role.cli;
+    if (!/^[A-Za-z0-9][\w.:[\]/-]*$/.test(model)) refuse(`Not a model name: ${model}`);
+    const maker = /^(claude|opus|sonnet|haiku|fable)/.test(model) ? "claude" : /^(gpt|codex|o\d)/.test(model) ? "codex" : model.startsWith("opencode/") ? "opencode" : role.cli;
     if (maker !== role.cli) refuse(`${name} runs ${role.cli}, which has no ${model}. Pick a role that runs ${maker} too: --role r`);
   }
   if (effort !== undefined && !EFFORTS.includes(effort)) refuse(`Effort: ${EFFORTS.join(", ")}.`);
+  if (role.cli === "opencode") noCost(model ?? role.model);
   return { ...role, model: model ?? role.model, effort: effort ?? role.effort };
 }
 // A task's role, model and effort after --role, --model and --effort. A new role starts from its own settings.
-function setRunner(task, { role, model, effort }) {
+function setRunner(task, { role, model, effort }, project) {
   if (role !== undefined) { task.role = role; delete task.model; delete task.effort; }
   if (model !== undefined) task.model = model;
   if (effort !== undefined) task.effort = effort;
-  return runsAs(task);
+  return runsAs(task, project);
 }
 const runnerText = (task) => [task.repo && `in ${task.repo}:`, task.role, task.model, task.effort].filter(Boolean).join(" ");
 
-function agentArgv(role, project, prompt, session) {
+// A task's private folder, OpenCode's home and temp. Beside the state folder, as the limit readings
+// are: Home's mods watch that one, and OpenCode writes all the time.
+const privateDir = (project, id) => path.join(`${STATE}-fence`, project, id);
+const dropPrivate = (project, id) => fs.rmSync(privateDir(project, id), { recursive: true, force: true });
+function opencodeArgv(role, project, id, prompt) {
+  const own = privateDir(project, id), tree = fs.realpathSync(worktree(project, id));
+  for (const dir of ["home", "tmp"]) fs.mkdirSync(path.join(own, dir), { recursive: true });
+  const dirs = { tree, own: fs.realpathSync(own), gitDir: fs.realpathSync(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")) };
+  const run = (args, env = []) => fenced(dirs, [...env, "opencode", ...args]);
+  // An effort the model doesn't list stops its first request, so ask what it takes.
+  const [shell, ...query] = run(["api", "get", "/api/model", "--standalone"]);
+  const model = JSON.parse(must(shell, query, { cwd: tree, timeout: 60_000 })).data.find((m) => `${m.providerID}/${m.id}` === noCost(role.model))
+    ?? refuse(`OpenCode has no model ${role.model}.`);
+  const variant = model.variants?.some((v) => v.id === role.effort) ? `#${role.effort}` : "";
+  // The model goes in as config: the screen takes no -m, only an agent's model applies the effort,
+  // and this wins over an opencode.json in the repository.
+  const settings = { model: role.model, default_agent: "build", agents: { build: { model: `${role.model}${variant}` } }, share: "disabled", autoupdate: false };
+  // --standalone: the shared background server runs outside the fence.
+  return run(["--standalone", "--auto", "--prompt", prompt], [`OPENCODE_CONFIG_CONTENT=${JSON.stringify(settings)}`]);
+}
+
+function agentArgv(role, project, id, prompt, session) {
   if (role.cli === "claude") return ["claude", "--session-id", session, "--model", role.model, "--effort", role.effort, "--permission-mode", "auto",
     "--settings", claudeSettings(project), prompt];
   // Near a usage limit Codex asks "switch to a cheaper model?". A message sent then
@@ -227,6 +318,7 @@ function agentArgv(role, project, prompt, session) {
   if (role.cli === "codex") return ["codex", "--no-daemon", "-m", role.model, "-s", "workspace-write", "-a", "never",
     "-c", `model_reasoning_effort="${role.effort}"`, "-c", "sandbox_workspace_write.network_access=true",
     "-c", "notice.hide_rate_limit_model_nudge=true", prompt];
+  if (role.cli === "opencode") return opencodeArgv(role, project, id, prompt);
   return refuse(`Unknown cli "${role.cli}" in config.json.`);
 }
 const fill = (name, values) => fs.readFileSync(path.join(HERE, "prompts", `${name}.md`), "utf8")
@@ -255,10 +347,12 @@ function launch(project, id, field, role, promptName, nextStatus, extra = {}, re
   try {
     retiring();
     kill(task[field]);
+    // The fence keeps hc from OpenCode: factory wait and status see it stop instead.
+    const last = role.cli === "opencode" ? "Stop." : `Run: hc send ${boss} "${id} ready"\n3. Stop.`;
     const prompt = fill(promptName, { project, id, title: task.title, spec: task.spec, manager: boss,
-      report: REPORT, base: task.base ?? at.main, check: at.check ?? "none set", ...extra });
+      report: REPORT, base: task.base ?? at.main, check: at.check ?? "none set", last, ...extra });
     terminal = hcJson("run", "--bg", "--no-notify", "--name", name, "--parent", boss, "--cwd", cwd,
-      "--label", `factory.project=${project}`, "--label", `factory.task=${id}`, "--", ...agentArgv(role, project, prompt, session.id)).address;
+      "--label", `factory.project=${project}`, "--label", `factory.task=${id}`, "--", ...agentArgv(role, project, id, prompt, session.id)).address;
     const outcome = settle(terminal, at.repo);
     mutate(project, (s) => {
       const t = taskOf(s, id);
@@ -398,21 +492,22 @@ function hasRoom(windows) {
   return !states.includes("over") && !states.includes("stale") && !states.every((s) => s === "unknown");
 }
 // Where else the work could go. Only a plan known to have room is offered.
-function elsewhere(cli, all, swap) {
+function elsewhere(project, cli, all, swap) {
   const other = cli === "codex" ? "claude" : "codex";
   if (!hasRoom(all[other])) {
     const full = Object.keys(WINDOWS).some((w) => judge(all[other][w], stopAt(w)) === "over");
     return `${full ? `${PLANS[other]} has no room either` : `What ${PLANS[other]} has left is unknown`} (${planText(all[other])}).`;
   }
-  const roles = Object.entries(config.roles);
+  const roles = Object.entries(config.roles).filter(([, r]) => allowed(r, project));
   if (cli === "codex") {
     const stand = roles.find(([, r]) => r.standsIn === "codex")?.[0];
     return stand && `For hard work: ${swap(stand)} (Claude: ${planText(all.claude)}).`;
   }
-  return [`Codex has room (${planText(all.codex)}):`, ...roles.filter(([, r]) => r.cli === "codex").map(([name, r]) => `  ${swap(name)}   (${r.use})`)].join("\n");
+  const codex = roles.filter(([, r]) => r.cli === "codex");
+  return codex.length ? [`Codex has room (${planText(all.codex)}):`, ...codex.map(([name, r]) => `  ${swap(name)}   (${r.use})`)].join("\n") : undefined;
 }
 // Refuses work on a plan that is at its line: the stop lines for a new start, 100% for what finishes one.
-function needRoom(cli, { values, command, flags = [], cant, line = () => 100, swap }) {
+function needRoom(cli, { values, command, flags = [], cant, line = () => 100, swap, project }) {
   if (values.anyway) return;
   const all = readings(), over = Object.keys(WINDOWS).filter((w) => judge(all[cli]?.[w], line(w)) === "over");
   if (!over.length) return;
@@ -424,15 +519,16 @@ function needRoom(cli, { values, command, flags = [], cant, line = () => 100, sw
   refuse([...over.map((w) => {
     const r = all[cli][w];
     return `${PLANS[cli]} is at ${r.used}% of its ${WINDOWS[w].name} limit, read at ${clock(r.at)} (${ago(r.at)}). It resets ${clock(r.resets)}.`;
-  }), `So ${cant}.`, swap && elsewhere(cli, all, (role) => swap(role, again)), wait,
+  }), `So ${cant}.`, swap && elsewhere(project, cli, all, (role) => swap(role, again)), wait,
   `To go ahead anyway: ${again} --anyway`].filter(Boolean).join("\n"));
 }
 const RUNNER = ["role", "model", "effort"];
 const projectFlag = (values) => (values.project === undefined ? "" : ` --project ${quote(values.project)}`);
 // Rework runs on the worker that stays, or on the one the task would get now.
-function roomToRework(task, staying, values, command) {
-  const cli = staying ? config.roles[task.role]?.cli : setRunner({ role: task.role, model: task.model, effort: task.effort }, values).cli;
-  needRoom(cli, { values, command, flags: RUNNER, cant: `${task.id} can't be reworked there`,
+function roomToRework(project, task, staying, values, command) {
+  if (staying) expectAllowed(task.role, project);
+  const cli = staying ? config.roles[task.role]?.cli : setRunner({ role: task.role, model: task.model, effort: task.effort }, values, project).cli;
+  needRoom(cli, { project, values, command, flags: RUNNER, cant: `${task.id} can't be reworked there`,
     swap: (role, again) => (staying ? `${SELF} edit ${task.id} --role ${role}${projectFlag(values)}, then ${again}`
       : `${SELF} ${command.map(quote).join(" ")} --role ${role}${projectFlag(values)}`) });
 }
@@ -493,7 +589,7 @@ function codexLog(dir, since) {
 // log, or while hc says it works.
 function cutOff(project, task, slot, live = liveTerminals()) {
   const on = task.sessions?.[slot];
-  if (!on || (task[slot] && task[slot] !== on.terminal) || wordOf(live.get(task[slot])) === "working") return null;
+  if (!on || on.cli === "opencode" || (task[slot] && task[slot] !== on.terminal) || wordOf(live.get(task[slot])) === "working") return null;
   try {
     const dir = fs.realpathSync(worktree(project, task.id));
     const file = on.cli === "claude" ? path.join(sessionDir(dir), `${on.id}.jsonl`) : codexLog(dir, on.at);
@@ -513,10 +609,10 @@ function cutOff(project, task, slot, live = liveTerminals()) {
   } catch { return null; }
 }
 // A role on the other plan for the same work, offered only when that plan is known to have room.
-function otherRole(task, cli) {
+function otherRole(project, task, cli) {
   const other = cli === "codex" ? "claude" : "codex";
   if (!hasRoom(readings()[other])) return null;
-  const roles = Object.entries(config.roles).filter(([, r]) => r.cli === other && r.prompt === config.roles[task.role]?.prompt);
+  const roles = Object.entries(config.roles).filter(([, r]) => r.cli === other && r.prompt === config.roles[task.role]?.prompt && allowed(r, project));
   return (cli === "codex" ? roles.find(([, r]) => r.standsIn === "codex") : roles.at(-1))?.[0];
 }
 function cutText(project, task, cut) {
@@ -525,7 +621,7 @@ function cutText(project, task, cut) {
   if (!review && fs.existsSync(path.join(worktree(project, task.id), REPORT))) return `${what}; its report is there: ${SELF} submit ${task.id}`;
   const when = !cut.resets ? "reset time unknown" : cut.auto ? `continues by itself after ${clock(cut.resets)}` : `${past ? "reset" : "resets"} ${clock(cut.resets)}`;
   const then = cut.auto ? "" : `. ${past ? "Now" : "Then"}: ${review ? `${SELF} stop ${task.id}, then ${SELF} review ${task.id}` : `${SELF} start ${task.id}`}`;
-  const role = !review && !past && otherRole(task, cut.cli);
+  const role = !review && !past && otherRole(project, task, cut.cli);
   return `${what}, ${when}${then}${role ? `. Or now: ${SELF} start ${task.id} --role ${role}` : ""}`;
 }
 // The same agent goes on in its own terminal: its conversation is kept and no launch is used.
@@ -949,7 +1045,7 @@ commands.manager = ({ positionals: [project, id = LEAD] }) => {
   const system = fill("manager", { project, repo: state.repo, main: state.main, workspaces: path.join(WORKSPACES, project), title: titleOf(manager),
     position: id === LEAD ? "You are the lead manager: everything no other manager is responsible for is yours. `factory status` lists the others, if any."
       : `You are one of several managers. You are responsible only for: ${manager.duty}\nThe lead manager has the rest. Where these instructions say the project, read your responsibility. Finishing (\`factory finish\`) reports your part to the lead and leaves the project open.`,
-    roles: Object.entries(config.roles).filter(([k]) => !["manager", "reviewer"].includes(k)).map(([k, r]) => `- \`${k}\` (${r.model}): ${r.use}`).join("\n") });
+    roles: Object.entries(config.roles).filter(([k, r]) => !["manager", "reviewer"].includes(k) && allowed(r, project)).map(([k, r]) => `- \`${k}\` (${r.model}): ${r.use}`).join("\n") });
   const r = spawnSync("claude", ["--model", role.model, "--effort", role.effort, "--permission-mode", "auto",
     "--settings", claudeSettings(project), "--append-system-prompt", system, ...start],
   { stdio: "inherit", cwd: state.repo, env: { ...process.env, FACTORY_PROJECT: project } });
@@ -1824,7 +1920,7 @@ commands.add = ({ values, positionals: [id] }) => {
   const { title, role } = values;
   if (!title || !role) refuse("Pass --title and --role.");
   const runner = {};
-  setRunner(runner, values);
+  setRunner(runner, values, project);
   const spec = values["spec-file"] ? fs.readFileSync(values["spec-file"], "utf8") : values.spec ?? refuse("Pass --spec or --spec-file.");
   mutate(project, (s) => {
     if (s.tasks.some((t) => t.id === id)) refuse(`Task "${id}" exists.`);
@@ -1850,8 +1946,8 @@ commands.start = ({ values, positionals: [id], rework }) => {
   const waiting = task.after.filter((dep) => taskOf(state, dep).status !== "done");
   if (waiting.length) refuse(`${id} waits for ${waiting.join(", ")}.`);
   const runner = { role: task.role, model: task.model, effort: task.effort };
-  const role = setRunner(runner, values);
-  needRoom(role.cli, { values, command: ["start", id], flags: RUNNER, cant: `${id} can't start there`, line: rework ? undefined : stopAt,
+  const role = setRunner(runner, values, project);
+  needRoom(role.cli, { project, values, command: ["start", id], flags: RUNNER, cant: `${id} can't start there`, line: rework ? undefined : stopAt,
     swap: (name) => `${SELF} start ${id} --role ${name}${projectFlag(values)}` });
   const last = task.runs?.at(-1);
   if (cut && task.status === "working" && live.has(task.terminal) && last?.role === runner.role && last.model === role.model && last.effort === role.effort) {
@@ -1872,7 +1968,7 @@ commands.start = ({ values, positionals: [id], rework }) => {
   });
   mutate(project, (s) => {
     const t = taskOf(s, id), last = t.runs?.at(-1);
-    setRunner(t, runner);
+    setRunner(t, runner, project);
     // Who has worked on the task, by the model's real name: the role's default can change later.
     if (last?.role !== t.role || last.model !== role.model || last.effort !== role.effort) {
       if (cut && last) last.cut = true;
@@ -1897,6 +1993,8 @@ commands.submit = ({ values, positionals: [id] }) => {
     if (!cutOff(project, taskOf(load(project), id), "terminal")) refuse(`${id}'s worker is going again by itself. Submit once it stops.`);
     kill(task.terminal);
   }
+  // A link would have factory read a file the agent itself can't.
+  if (!fs.lstatSync(reportFile).isFile()) refuse(`${id}'s ${REPORT} isn't a plain file.`);
   const report = fs.readFileSync(reportFile, "utf8");
   git(dir, "add", "-A");
   const markers = exec("git", ["-C", dir, "grep", "--cached", "-lE", "^(<<<<<<<|>>>>>>>) "]).out;
@@ -1921,6 +2019,7 @@ commands.submit = ({ values, positionals: [id] }) => {
 commands.review = ({ values, positionals: [id] }) => {
   const project = currentProject(values.project), state = load(project), task = taskOf(state, id);
   if (!(task.status === "review" && !liveTerminals().has(task.reviewer))) expectStatus(task, "submitted");
+  expectAllowed("reviewer", project);
   needRoom(config.roles.reviewer.cli, { values, command: ["review", id], cant: `${id} can't be reviewed yet` });
   const head = git(worktree(project, id), "rev-parse", "HEAD");
   mutate(project, (s) => { taskOf(s, id).reviewing = head; });
@@ -1952,10 +2051,11 @@ commands.rework = ({ values, positionals: [id, ...words] }) => {
   const message = words.join(" ") || task.notes;
   if (!message) refuse("Say what to change.");
   const staying = liveTerminals().has(task.terminal);
-  roomToRework(task, staying, values, ["rework", id, ...(words.length ? [words.join(" ")] : [])]);
+  roomToRework(project, task, staying, values, ["rework", id, ...(words.length ? [words.join(" ")] : [])]);
   fs.rmSync(path.join(worktree(project, id), REPORT), { force: true });
   kill(task.reviewer);
-  const text = `Changes needed on ${id}:\n${message}\n\nFix them, rewrite ${REPORT}, then: hc send ${managerRef(state, task.manager).terminal} "${id} ready"`;
+  const ready = task.sessions?.terminal?.cli === "opencode" ? "." : `, then: hc send ${managerRef(state, task.manager).terminal} "${id} ready"`;
+  const text = `Changes needed on ${id}:\n${message}\n\nFix them, rewrite ${REPORT}${ready}`;
   if (staying) {
     must("hc", ["send", task.terminal, text]);
     mutate(project, (s) => Object.assign(taskOf(s, id), { status: "working", reviewer: null, reviewed: null, since: Date.now() }));
@@ -1973,7 +2073,7 @@ commands.sync = ({ values, positionals: [id] }) => {
   // A follow-up started from our upload and stays on it; other tasks follow the base.
   const host = state.uploads && hostState(state, at.repo, task.branch);
   const main = host ? (task.follows && host.there) || host.base : at.main;
-  roomToRework(taskOf(state, id), liveTerminals().has(taskOf(state, id).terminal), values, ["sync", id]); // before main is merged in
+  roomToRework(project, taskOf(state, id), liveTerminals().has(taskOf(state, id).terminal), values, ["sync", id]); // before main is merged in
   const dir = worktree(project, id);
   const r = exec("git", ["-C", dir, "merge", "--no-edit", main]);
   const files = git(dir, "diff", "--name-only", "--diff-filter=U");
@@ -1991,6 +2091,7 @@ function finishTask(project, id, notes) {
   kill(task.reviewer);
   const removed = exec("git", ["-C", homeOf(state, task.repo).repo, "worktree", "remove", worktree(project, id)]);
   mutate(project, (s) => Object.assign(taskOf(s, id), { status: "done", terminal: null, reviewer: null, notes: notes ?? task.notes, since: Date.now() }));
+  dropPrivate(project, id);
   if (removed.code !== 0) say(`Kept the worktree: ${removed.err}`);
 }
 
@@ -2115,7 +2216,8 @@ commands.edit = ({ values, positionals: [id] }) => {
       delete managerRef(s, values.manager).summary;
       if (values.manager === LEAD) delete task.manager; else task.manager = values.manager;
     }
-    if (runner) setRunner(task, values);
+    if (runner) setRunner(task, values, project);
+    else expectAllowed(task.role, project);
     let retired = null;
     if (runner || moved || spec !== undefined) { // a resting worker would report to its old manager
       retired = task.terminal;
@@ -2179,6 +2281,7 @@ commands.drop = ({ values, positionals: [id] }) => {
     if (needed.length) refuse(`Drop what waits for ${id} first: ${needed.join(", ")}.`);
     s.tasks = s.tasks.filter((t) => t !== task);
   });
+  dropPrivate(project, id);
   const dir = worktree(project, id);
   say(`Dropped ${id}.${fs.existsSync(dir) ? ` Its files stay in ${dir}.` : ""}`);
 };
