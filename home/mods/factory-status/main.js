@@ -134,7 +134,9 @@ export default class FactoryStatus extends View {
       if (r?.code !== 0) return;
       this.projects = JSON.parse(r.stdout);
       // What the sidebar shows: who waits for the person, and the role or model behind each agent.
-      const { roles = {}, sectors = {} } = await readTextFile(`${home()}/.config/factory/config.json`).then((x) => JSON.parse(x), () => ({}));
+      const settings = await exec(`${home()}/.local/bin/factory`, ["config"], { timeout: 20000 });
+      if (settings.code !== 0) return;
+      const { roles = {}, sectors = {} } = JSON.parse(settings.stdout);
       const models = {}, waits = [], logos = {}, sector = {}, questions = [];
       for (const p of this.projects) {
         if (p.sector && p.manager?.space) sector[p.manager.space] = p.sector;

@@ -1,0 +1,21 @@
+# Allow maintained root files; each configuration directory owns its contents.
+/*
+!/.gitignore
+!/.prettierignore
+!/.prettierrc.yaml
+!/.typos.toml
+!/AGENTS.md
+!/CLAUDE.md
+!/README.md
+!/checks.sh
+!/default.nix
+!/flake.lock
+!/flake.nix
+!/format.sh
+!/licenses/
+!/home/
+!/factory/
+/factory/*
+!/factory/config.json
+!/factory/factory.mjs
+!/factory/prompts/

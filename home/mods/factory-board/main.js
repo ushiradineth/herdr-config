@@ -94,7 +94,9 @@ export default class FactoryBoard extends View {
         const r = await this.factory(["status", "--all"]);
         if (r.code !== 0) throw new Error(r.stderr);
         // Who can take tasks, for changing a task's runner.
-        const { roles } = JSON.parse(await readTextFile(`${home()}/.config/factory/config.json`).catch(() => null) ?? "{}");
+        const settings = await this.factory(["config"]);
+        if (settings.code !== 0) throw new Error(settings.stderr);
+        const { roles } = JSON.parse(settings.stdout);
         this.roles = Object.fromEntries(Object.entries(roles ?? {}).filter(([id]) => !["manager", "reviewer"].includes(id)));
         this.projects = JSON.parse(r.stdout).sort((a, b) => b.updated - a.updated);
         this.prepareAnswers();

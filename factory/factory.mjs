@@ -10,7 +10,30 @@ import { parseArgs } from "node:util";
 
 const HERE = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const expand = (p) => path.resolve(p.replace(/^~(?=\/|$)/, homedir()));
-const config = JSON.parse(fs.readFileSync(process.env.FACTORY_CONFIG ?? path.join(HERE, "config.json"), "utf8"));
+const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+function mergeConfig(base, local) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(local)) {
+    merged[key] = key !== "sectors" && object(value) && object(base[key]) ? mergeConfig(base[key], value) : value;
+  }
+  return merged;
+}
+function readConfig(file, optional = false) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!object(value)) throw new Error("expected a JSON object");
+    if (Object.hasOwn(value, "sectors") && (!object(value.sectors) || !Object.keys(value.sectors).length)) {
+      throw new Error("sectors must be a non-empty object");
+    }
+    return value;
+  } catch (e) {
+    if (optional && e.code === "ENOENT") return {};
+    process.stderr.write(`Cannot read ${file}: ${e.message}\n`);
+    process.exit(1);
+  }
+}
+const configFile = process.env.FACTORY_CONFIG ?? path.join(HERE, "config.json");
+const config = mergeConfig(readConfig(configFile), readConfig(path.join(path.dirname(configFile), "config.local.json"), true));
 const PROJECTS = expand(config.projectsDir);
 const WORKSPACES = expand(config.workspacesDir);
 const STATE = expand(config.stateDir);
@@ -516,6 +539,8 @@ function resume(project, id, cut, values) {
 
 const commands = {};
 
+commands.config = () => say(JSON.stringify(config));
+
 commands.limits = ({ positionals: [what] }) => {
   // Runs inside every Claude session: it says nothing and never fails.
   if (what === "record") { try { record(); } catch {} return; }
@@ -815,7 +840,7 @@ commands.manager = ({ positionals: [project, id = LEAD] }) => {
 // ---- Jiyu: the person's own agent, over every factory. Managers' questions reach it first.
 
 // A folder of its own: starting in the home folder would mean trusting all of it, every time.
-const JIYU_DIR = path.join(WORKSPACES, "jiyu");
+const JIYU_DIR = path.join(homedir(), "jiyu");
 const jiyuFile = () => path.join(STATE, "jiyu.json");
 const loadJiyu = () => { try { return JSON.parse(fs.readFileSync(jiyuFile(), "utf8")); } catch (e) { if (e.code === "ENOENT") return null; throw e; } };
 function saveJiyu(jiyu) {
@@ -2063,6 +2088,7 @@ const HELP = `factory: a manager agent per project, with workers under it
   repo [<id> <folder> [--check c]]
                                   attach another repository for tasks to work in, or list them
   jiyu                            go to Jiyu, who oversees every factory, or start it
+  config                          merged configuration as JSON
   overview                        every factory: managers, open work, questions
   tell --project p <text>         message a manager
   open [name]                     go to a project's manager, or restart it
