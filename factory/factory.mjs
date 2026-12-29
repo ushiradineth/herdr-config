@@ -1130,11 +1130,17 @@ const complete = (home, issue, summary, inbox = null) => {
 };
 const isHeld = (project, id) => Boolean(load(project).handed?.some((x) => String(x.issue) === String(id)));
 // Tells the manager who has an issue. Returns what Jiyu should know about it.
-function tellHolder(issue, text) {
-  const state = load(issue.project), manager = state.handed?.find((x) => x.issue === issue.id)?.manager;
-  if (!manager) return "";
-  const sent = exec("hc", ["send", managerRef(state, manager).terminal, `${NEWS} ${text}`], { timeout: 20000 }).code === 0;
-  return sent ? `\n${issue.project}'s manager has been told.` : `\n${issue.project}'s manager could NOT be told. Tell them: ${text}`;
+function tellHolder(issue, text, state, entry, terminal) {
+  try {
+    state ??= load(issue.project);
+    entry ??= state.handed?.find((x) => String(x.issue) === String(issue.id));
+    if (!entry) return "";
+    terminal ??= managerRef(state, entry.manager ?? LEAD).terminal;
+    const sent = exec("hc", ["send", terminal, `${NEWS} ${text}`], { timeout: 20000 }).code === 0;
+    return sent ? `\n${issue.project}'s manager has been told.` : `\n${issue.project}'s manager could NOT be told. Tell them: ${text}`;
+  } catch {
+    return `\n${issue.project}'s manager could NOT be told. Tell them: ${text}`;
+  }
 }
 // Second thoughts about an accepted issue: its factory stops until the person resumes it.
 function holdIssue(id, hold) {
@@ -1331,21 +1337,61 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
   if (result?.ring && hasMail()) deliverLater(result.now);
   say(typeof result === "string" ? result : result?.say ?? "Home updated.");
 };
-// Gives an accepted issue to a factory. Its manager sees it in `factory status` and picks the moment.
+// Gives an accepted issue to a factory or moves one already handed over.
+function finishHandOver(project, boss, told = "") {
+  say(`${project} has it. Its manager starts it when it fits the work in hand.${told}`);
+  if (RESTING.has(wordOf(liveTerminals().get(boss.terminal)))) must("hc", ["send", boss.terminal, `${NEWS} there is new work the person approved. Run: ${SELF} status`]);
+}
 function handOver([id, ...words], { project, manager }) {
   if (!project) refuse("Pass --project.");
   const text = short(words.join(" "), 4000, "What to hand over"), boss = managerRef(load(project), manager);
+  const nextManager = manager ?? LEAD, at = Date.now();
+  let oldHolder = null;
   changeHome((home) => {
-    const issue = issueOf(home, id, "waiting");
+    const issue = issueOf(home, id, "waiting", "handed");
     if (issue.hold) refuse(`Issue ${id} is on hold until the person resumes it.`);
     expectRead(issue);
+    if (issue.status === "handed") {
+      const oldProject = issue.project;
+      const oldState = oldProject && fs.existsSync(stateFile(oldProject)) ? load(oldProject) : null;
+      const oldEntry = oldState?.handed?.find((x) => String(x.issue) === String(id)) ?? null;
+      if (oldProject === project && (oldState?.handed ?? []).some((x) => String(x.issue) === String(id) && (x.manager ?? LEAD) === nextManager)) {
+        refuse(`Issue ${id} is already with ${project}'s ${titleOf(boss)}. Use ${SELF} tell --project ${project} to pass something on.`);
+      }
+      const oldIssue = { ...issue };
+      if (oldEntry) {
+        const message = `Issue ${id} (${nameOf(issue)}) went to ${project}. Stop work on it at a safe point, keep its files, start and merge nothing more for it, and tell Jiyu what is left out.`;
+        let terminal;
+        try { terminal = managerRef(oldState, oldEntry.manager ?? LEAD).terminal; } catch {}
+        oldHolder = { issue: oldIssue, project: oldProject, state: oldState, entry: oldEntry, terminal, message };
+      }
+      const nextEntry = { issue: Number(id), text, manager: nextManager, at };
+      mutate(project, (state) => {
+        const handed = state.handed ??= [];
+        if (oldProject === project && oldEntry) {
+          const index = handed.findIndex((entry) => String(entry.issue) === String(id) && entry.at === oldEntry.at && (entry.manager ?? LEAD) === (oldEntry.manager ?? LEAD));
+          if (index >= 0) handed.splice(index, 1, nextEntry);
+          else handed.push(nextEntry);
+        } else handed.push(nextEntry);
+      });
+      leave(home, issue);
+      Object.assign(issue, { project });
+      happened(issue, "handed", "jiyu");
+      return;
+    }
+    const nextEntry = { issue: Number(id), text, manager: nextManager, at };
+    mutate(project, (state) => { (state.handed ??= []).push(nextEntry); });
     leave(home, issue);
     Object.assign(issue, { status: "handed", project });
     happened(issue, "handed", "jiyu");
   });
-  mutate(project, (s) => { (s.handed ??= []).push({ issue: Number(id), text, manager: manager ?? LEAD, at: Date.now() }); });
-  if (RESTING.has(wordOf(liveTerminals().get(boss.terminal)))) must("hc", ["send", boss.terminal, `${NEWS} there is new work the person approved. Run: ${SELF} status`]);
-  say(`${project} has it. Its manager starts it when it fits the work in hand.`);
+  const told = oldHolder ? tellHolder(oldHolder.issue, oldHolder.message, oldHolder.state, oldHolder.entry, oldHolder.terminal) : "";
+  if (oldHolder && oldHolder.project !== project) mutate(oldHolder.project, (state) => {
+    const { entry } = oldHolder;
+    const index = state.handed?.findIndex((x) => String(x.issue) === String(id) && x.at === entry.at && (x.manager ?? LEAD) === (entry.manager ?? LEAD)) ?? -1;
+    if (index >= 0) state.handed.splice(index, 1);
+  });
+  finishHandOver(project, boss, told);
 }
 
 // ---- How a factory is doing, in its manager's words: reports, measures of success, and what it learns
@@ -2354,7 +2400,7 @@ Used by Jiyu
   home accept <n>, home reject <n>, home done <n>
                                   only when the person said so
   home hand <n> --project p <text>
-                                  give an accepted issue to a factory
+                                  give an accepted issue to a factory; move a handed issue
   home hold <n>, home resume <n>  pause an accepted issue; only when the person said so
   home urgent <n>                 mark it urgent, or not any more
   home yours <n>                  the person does it
