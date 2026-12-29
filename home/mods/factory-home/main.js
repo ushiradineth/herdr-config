@@ -660,7 +660,7 @@ export default class FactoryHome extends View {
     const row = (task, key) => {
       const state = task.status === "done" ? "done" : task.usageLimit ? "usage limit" : { queued: "waiting", working: "working", submitted: "in review", review: "in review", changes: "sent back", approved: "approved", stopped: "stopped" }[task.status];
       const since = task.status !== "done" && task.usageLimit ? task.usageLimit.at : task.since;
-      const text = `${task.id} · ${task.modelName ?? task.model ?? "Unknown model"} · ${state}${since == null ? "" : ` · ${ago(since)}`}`;
+      const text = `${task.id} · ${task.model ?? task.role ?? task.modelName ?? "Unknown model"} · ${state}${since == null ? "" : ` · ${ago(since)}`}`;
       const address = task.liveTerminal ?? (task.status === "review" ? task.reviewer : task.terminal);
       const live = address && terminals().some((a) => a.address === address && a.state === "live");
       return middle().id(`home-work-${x.id}-${key}/${task.id}`).when(Boolean(live), (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click(() => showAgent(address)))
