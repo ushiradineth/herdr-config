@@ -1844,28 +1844,39 @@ function checkAfter(state, id, after) {
 }
 
 function taskLink(state, values, named = [], editing = false) {
-  const issue = values.issue, noIssue = values["no-issue"];
+  let issue = values.issue;
+  const noIssue = values["no-issue"];
   const form = `--issue <n> or --no-issue "<why>"`;
   if (issue !== undefined && noIssue !== undefined) refuse(`Choose exactly one: ${form}.`);
   if (noIssue !== undefined) {
     if (!noIssue.trim()) refuse(`Give the upkeep reason: --no-issue "<why>".`);
     return { noIssue: short(noIssue, 1000, "An upkeep reason") };
   }
+  let inherited = false;
+  if (issue === undefined && named.length) {
+    const tasks = named.map((id) => taskOf(state, id));
+    if (tasks[0].issue !== undefined && tasks.every((t) => t.issue === tasks[0].issue)) {
+      issue = String(tasks[0].issue);
+      inherited = true;
+    }
+  }
+  const source = `Issue ${issue}${inherited ? ` carried on from ${named.join(", ")}` : ""}`;
   if (issue !== undefined) {
     if (!/^[1-9]\d*$/.test(issue) || !Number.isSafeInteger(Number(issue))) refuse(`Use a positive issue number: --issue <n>, or --no-issue "<why>".`);
     if (editing) {
       if (!loadHome().issues.some((x) => String(x.id) === issue)) refuse(`No issue ${issue}. Use ${form}.`);
     } else {
-      const entries = (state.handed ?? []).filter((x) => String(x.issue) === issue && !x.hold && !x.done);
-      const entry = entries.find((x) => (x.manager ?? LEAD) === chosenManager(state, values)) ?? entries.find((x) => !x.won) ?? entries[0];
-      if (entry?.won) refuse(`The part of ${state.project}/${entry.manager ?? LEAD} for issue ${issue} is finished. Ask Jiyu to give it more work: ${SELF} home hand ${issue} --also --project ${state.project} --manager ${entry.manager ?? LEAD} "<goal, reasons, limits>"`);
-      if (!entry) refuse(`Issue ${issue} isn't active in ${state.project}'s handed work. Use ${form}.`);
+      const handed = (state.handed ?? []).filter((x) => String(x.issue) === issue);
+      const entries = handed.filter((x) => !x.hold && !x.done), manager = chosenManager(state, values);
+      const entry = entries.find((x) => (x.manager ?? LEAD) === manager) ?? entries.find((x) => !x.won) ?? entries[0];
+      if (entry?.won) refuse(`${source}: the part of ${state.project}/${entry.manager ?? LEAD} is finished. Ask Jiyu to give it more work: ${SELF} home hand ${issue} --also --project ${state.project} --manager ${entry.manager ?? LEAD} "<goal, reasons, limits>". Or use --issue <n> of an active issue, or --no-issue "<why>".`);
+      if (!entry) {
+        const previous = handed.find((x) => (x.manager ?? LEAD) === manager) ?? handed[0];
+        const reason = previous?.hold ? "is on hold" : previous?.done ? "is done" : `is not with ${state.project}`;
+        refuse(`${source} ${reason}. Use --issue <n> of an active issue, or --no-issue "<why>".`);
+      }
     }
     return { issue: Number(issue) };
-  }
-  if (named.length) {
-    const tasks = named.map((id) => taskOf(state, id));
-    if (tasks[0].issue !== undefined && tasks.every((t) => t.issue === tasks[0].issue)) return { issue: tasks[0].issue };
   }
   const home = loadHome();
   const issues = [...new Set((state.handed ?? []).map((x) => x.issue))].map((id) => {
