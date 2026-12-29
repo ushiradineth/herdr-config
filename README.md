@@ -171,13 +171,16 @@ A set has 1 to 8 questions. Question and option ids use 1 to 32 characters from 
 within the set or question. Question text is 1 to 300 characters. Leave out options for an open
 question, or give 2 to 4 options with labels of 1 to 60 characters and optional `then` text of up
 to 120. One option may be suggested; `multiple: true` allows several suggestions and picks. Unknown
-keys are refused. Approvals name the action and target and take no options or suggestions; the
-program supplies `yes` and `no`, with one pick allowed.
+keys are refused. Approval text needs at least four words; prompts require it to name the action and
+target. Approvals take no options or suggestions; the program supplies `yes` and `no`, with one pick
+allowed.
 
-`ask` gives Jiyu the ids and options in its terminal. `factory answer` still settles it with text.
-`raise` passes the set to the person unchanged, or replaces it with its own `--questions` file. The
-message keeps a unique `card` id and `questions`, plus readable text for terminals and the board.
-`factory status --all` and `factory home` include the full records as JSON for the screen card.
+`ask` gives Jiyu the ids and options in its terminal, keeping the set out of the person's chat until
+raised or delivery fails. It refuses another question while one is open. `factory answer` still
+settles it with text. `raise` passes the set to the person unchanged, or replaces it with its own
+`--questions` file. The message keeps a unique `card` id and `questions`, plus readable text for
+terminals and the board. `factory status --all` and `factory home` include the full records as JSON
+for the screen card.
 
 Only the person can run `factory home answer <card> --answers <file|->`, supplying the whole set. An
 unknown caller or failed caller lookup is refused:
@@ -191,8 +194,8 @@ without a pick counts as no. The asker receives one message with every question 
 including skips and the exact approval text. The original message stores `answers` and `answeredAt`.
 A failed delivery to a manager leaves it unchanged; answers for Jiyu enter its durable inbox as
 typed replies do. A typed reply, `factory answer`, a replacement set in that conversation, or an
-issue's Done or Reject closes the card with `closedAt`. An answered or closed card refuses another
-answer.
+issue's Done, Reject or `home complete` closes the card with `closedAt`. An answered or closed card
+refuses another answer.
 
 ## Who is calling
 
