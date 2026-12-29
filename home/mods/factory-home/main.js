@@ -527,7 +527,7 @@ export default class FactoryHome extends View {
       .when(open, (el) => el.bg(t.selected)).hover((s) => s.bg(open ? t.selected : t.hover))
       .on_click((_e, cx) => this.show(open ? null : x.id, cx))
       .child(this.status(t, `home-status-${x.id}`, label, color))
-      .child(div().flex_1().min_w(0).truncate().text_color(x.status === "complete" ? t.muted : t.foreground).child(titleOf(x.text)))
+      .child(div().flex_1().min_w(0).truncate().text_color(x.status === "complete" ? t.muted : t.foreground).child(x.title ?? titleOf(x.text)))
       .when(Boolean(x.urgent) && x.status !== "complete", (el) => el.child(svg("mods/factory-home/urgent.svg").size(12).flex_none().text_color(t.accent)))
       .when(x.due !== null && x.status !== "complete", (el) => el.child(div().flex_none().text_size(11.5).text_color(isDue(x) ? t.blocked : t.dim).child(dueText(x))))
       .when(Boolean(x.project) && !before, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(x.project)));
@@ -581,7 +581,7 @@ export default class FactoryHome extends View {
     return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(38).pb(16).gap(14)
       .child(h_flex().w_full().flex_none().gap(9).items_center()
         .child(this.status(t, "home-chat-status", label, color))
-        .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(titleOf(x.text)))
+        .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.title ?? titleOf(x.text)))
         .when(actions.length > 0, (el) => el.child(this.group(t, actions)))
         .child(this.closer(t)))
       .child(this.conversation(t, x).flex_1())
