@@ -1335,15 +1335,52 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
 function handOver([id, ...words], { project, manager }) {
   if (!project) refuse("Pass --project.");
   const text = short(words.join(" "), 4000, "What to hand over"), boss = managerRef(load(project), manager);
-  changeHome((home) => {
-    const issue = issueOf(home, id, "waiting");
-    if (issue.hold) refuse(`Issue ${id} is on hold until the person resumes it.`);
-    expectRead(issue);
-    leave(home, issue);
-    Object.assign(issue, { status: "handed", project });
-    happened(issue, "handed", "jiyu");
+  const home = loadHome(), issue = issueOf(home, id, "waiting", "handed");
+  if (issue.hold) refuse(`Issue ${id} is on hold until the person resumes it.`);
+  expectRead(issue);
+  const nextManager = manager ?? LEAD, at = Date.now();
+  if (issue.status === "handed") {
+    if (issue.project === project && (load(project).handed ?? []).some((x) => String(x.issue) === String(id) && (x.manager ?? LEAD) === nextManager)) {
+      refuse(`Issue ${id} is already with ${project}'s ${titleOf(boss)}. Use ${SELF} tell --project ${project} to pass something on.`);
+    }
+    const oldProject = issue.project;
+    let oldEntry = null, oldState = null;
+    if (oldProject && fs.existsSync(stateFile(oldProject))) {
+      oldState = load(oldProject);
+      oldEntry = oldState.handed?.find((x) => String(x.issue) === String(id)) ?? null;
+    }
+    let told = "";
+    if (oldState && oldEntry) {
+      const message = `Issue ${id} (${nameOf(issue)}) went to ${project}. Stop work on it at a safe point, keep its files, start and merge nothing more for it, and tell Jiyu what is left out.`;
+      const oldManager = oldEntry.manager ?? LEAD;
+      let sent = false;
+      try { sent = exec("hc", ["send", managerRef(oldState, oldManager).terminal, `${NEWS} ${message}`], { timeout: 20000 }).code === 0; } catch {}
+      told = sent ? `\n${oldProject}'s manager has been told.` : `\n${oldProject}'s manager could NOT be told. Tell them: ${message}`;
+    }
+    mutate(project, (s) => { (s.handed ??= []).push({ issue: Number(id), text, manager: nextManager, at }); });
+    changeHome((state) => {
+      const current = issueOf(state, id, "handed");
+      leave(state, current);
+      Object.assign(current, { project });
+      happened(current, "handed", "jiyu");
+    });
+    if (oldState && oldEntry) mutate(oldProject, (s) => {
+      const at = s.handed?.findIndex((x) => String(x.issue) === String(id) && x.at === oldEntry.at && (x.manager ?? LEAD) === (oldEntry.manager ?? LEAD)) ?? -1;
+      if (at >= 0) s.handed.splice(at, 1);
+    });
+    if (RESTING.has(wordOf(liveTerminals().get(boss.terminal)))) must("hc", ["send", boss.terminal, `${NEWS} there is new work the person approved. Run: ${SELF} status`]);
+    say(`${project} has it. Its manager starts it when it fits the work in hand.${told}`);
+    return;
+  }
+  changeHome((state) => {
+    const current = issueOf(state, id, "waiting");
+    if (current.hold) refuse(`Issue ${id} is on hold until the person resumes it.`);
+    expectRead(current);
+    leave(state, current);
+    Object.assign(current, { status: "handed", project });
+    happened(current, "handed", "jiyu");
   });
-  mutate(project, (s) => { (s.handed ??= []).push({ issue: Number(id), text, manager: manager ?? LEAD, at: Date.now() }); });
+  mutate(project, (s) => { (s.handed ??= []).push({ issue: Number(id), text, manager: nextManager, at }); });
   if (RESTING.has(wordOf(liveTerminals().get(boss.terminal)))) must("hc", ["send", boss.terminal, `${NEWS} there is new work the person approved. Run: ${SELF} status`]);
   say(`${project} has it. Its manager starts it when it fits the work in hand.`);
 }
@@ -2354,7 +2391,7 @@ Used by Jiyu
   home accept <n>, home reject <n>, home done <n>
                                   only when the person said so
   home hand <n> --project p <text>
-                                  give an accepted issue to a factory
+                                  give an accepted issue to a factory; move a handed issue
   home hold <n>, home resume <n>  pause an accepted issue; only when the person said so
   home urgent <n>                 mark it urgent, or not any more
   home yours <n>                  the person does it
