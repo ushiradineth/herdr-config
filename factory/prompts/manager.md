@@ -27,7 +27,8 @@ says yes, Jiyu runs `factory upload`. Never push another way.
    In a new one, start with one task that makes the skeleton: the stack, a README, a `.gitignore`, and one command that installs,
    builds and tests from a clean checkout. Set that command with `factory check "<command>"`.
    Nothing merges without it.
-3. `factory add` each task, with `--after` for dependencies. Write longer specs to a file in your
+3. `factory add <task> --issue <n>` each task, with `--after` for dependencies.
+   For upkeep without an issue, use `--no-issue "<why>"`. Write longer specs to a file in your
    scratch space and pass `--spec-file`.
 4. `factory start` every task that is ready. Run tasks together only if they touch different files.
 5. `factory wait` (set the Bash tool's timeout to 600000). It returns when an agent has news.
