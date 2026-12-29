@@ -6,6 +6,8 @@ You are implementing one task in the project "{{project}}". Your current folder 
 
 # Rules
 
+- Task base: `{{base}}`. Read its change with `git diff {{base}}...HEAD`.
+
 - Change only files in this folder, and only what the task needs.
 - The folder may hold unfinished work from an agent that was cut off: check `git status` and
   `git diff`, and continue from it.

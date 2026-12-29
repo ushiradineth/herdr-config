@@ -47,7 +47,12 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 const say = (text) => process.stdout.write(`${text}\n`);
 const quote = (word) => (/^[\w.,:/@-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
 
+let uploadCommand = false;
 function exec(cmd, args, options = {}) {
+  if (cmd === "git" && (uploadCommand || projects().some((p) => {
+    const s = load(p), cwd = args[args.indexOf("-C") + 1];
+    return s.uploads && [s.repo, ...(s.repos ?? []).map((r) => r.repo), path.join(WORKSPACES, p)].some((r) => cwd === r || cwd?.startsWith(r + path.sep));
+  }))) args = ["-c", "core.hooksPath=/dev/null", ...args];
   const r = spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 64 << 20, ...options });
   if (r.error) refuse(`${cmd}: ${r.error.message}`);
   return { code: r.status, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
@@ -248,7 +253,7 @@ function launch(project, id, field, role, promptName, nextStatus, extra = {}, re
     retiring();
     kill(task[field]);
     const prompt = fill(promptName, { project, id, title: task.title, spec: task.spec, manager: boss,
-      report: REPORT, base: at.main, check: at.check ?? "none set", ...extra });
+      report: REPORT, base: task.base ?? at.main, check: at.check ?? "none set", ...extra });
     terminal = hcJson("run", "--bg", "--no-notify", "--name", name, "--parent", boss, "--cwd", cwd,
       "--label", `factory.project=${project}`, "--label", `factory.task=${id}`, "--", ...agentArgv(role, project, prompt, session.id)).address;
     const outcome = settle(terminal, at.repo);
@@ -730,6 +735,111 @@ commands.logo = ({ values, positionals: [file] }) => {
   say(logo ? `Logo set from ${file}.` : "Logo removed.");
 };
 
+// Upload policy lives only in project state. Git's shared config also covers task worktrees.
+const ATTRIBUTION = /\b(Claude|Codex|GPT|Anthropic|OpenAI|Copilot|AI|Co-authored-by|Generated with|factory)\b/i;
+const PUSH_OFF = "/factory-upload-required/use-factory-upload-instead-of-git-push";
+const uploadOwner = () => { if (isWorking() && !isJiyu()) refuse("Only the person and Jiyu may change uploads or upload work."); };
+function uploadClone(repo, project) {
+  const root = fs.realpathSync(repo), common = fs.realpathSync(path.resolve(repo, git(repo, "rev-parse", "--git-common-dir")));
+  const trees = git(repo, "worktree", "list", "--porcelain").split("\n").filter((s) => s.startsWith("worktree ")).map((s) => s.slice(9));
+  if (path.dirname(root) !== fs.realpathSync(PROJECTS) || common !== path.join(root, ".git") || trees.some((t) => t !== root && !t.startsWith(path.join(fs.realpathSync(WORKSPACES), project) + path.sep)))
+    refuse(`${repo}: uploads need a direct clone in ${PROJECTS}; common git directory must be its own .git, and linked worktrees must be inside ${path.join(WORKSPACES, project)}.`);
+}
+function blockPush(repo) {
+  const remotes = {};
+  git(repo, "remote", "get-url", "origin");
+  for (const remote of git(repo, "remote").split("\n").filter(Boolean)) {
+    remotes[remote] = exec("git", ["-C", repo, "config", "--get-all", `remote.${remote}.pushurl`]).out.split("\n").filter(Boolean);
+    git(repo, "config", "--replace-all", `remote.${remote}.pushurl`, PUSH_OFF);
+  }
+  return { remotes, branches: {} };
+}
+commands.uploads = ({ values }) => {
+  const project = currentProject(values.project);
+  if (!["base", "pattern", "message", "none"].some((k) => values[k] !== undefined)) return say(JSON.stringify(load(project).uploads ?? null, null, 2));
+  uploadOwner();
+  mutate(project, (s) => {
+    if (values.none) {
+      for (const [repo, record] of Object.entries(s.uploads?.repositories ?? {})) for (const [remote, urls] of Object.entries(record.remotes)) {
+        if (!git(repo, "remote").split("\n").includes(remote)) continue;
+        const unset = exec("git", ["-C", repo, "config", "--unset-all", `remote.${remote}.pushurl`]);
+        if (![0, 5].includes(unset.code)) refuse(unset.err || unset.out); // 5: already unset
+        for (const url of urls) git(repo, "config", "--add", `remote.${remote}.pushurl`, url);
+      }
+      delete s.uploads;
+      for (const task of s.tasks) if (task.status !== "done") { delete task.branch; delete task.base; delete task.follows; }
+      return;
+    }
+    const { base, pattern, message } = values;
+    if (!base || !pattern || !message) refuse("Pass --base, --pattern and --message together.");
+    git(s.repo, "check-ref-format", "--branch", base);
+    let names; try { names = new RegExp(pattern); new RegExp(message); } catch { refuse("Upload patterns must be valid regular expressions."); }
+    if (names.test(base)) refuse("The branch pattern matches the base.");
+    const repos = [s, ...(s.repos ?? [])];
+    for (const { repo } of repos) { uploadClone(repo, project); git(repo, "remote", "get-url", "origin"); }
+    const repositories = s.uploads?.repositories ?? {};
+    for (const { repo } of repos) repositories[repo] ??= blockPush(repo);
+    s.uploads = { base, pattern, message, repositories };
+  });
+  say(values.none ? "Uploads off; push addresses restored." : "Uploads on; ordinary git push is disabled. Use factory upload.");
+};
+// The one branch a task may push.
+function checkBranch(policy, repo, branch) {
+  if (!branch || branch.includes("+") || branch === policy.base || !new RegExp(policy.pattern).test(branch)
+    || exec("git", ["-C", repo, "check-ref-format", "--branch", branch]).out !== branch) refuse(`Uploads need --branch <name>: matching ${policy.pattern}, not the base, with no spaces or refspec characters.`);
+}
+// The fetched base, and the task's branch on the remote: absent, or exactly our last upload of it.
+function hostState(state, repo, branch) {
+  const { base, repositories } = state.uploads, ref = `refs/remotes/origin/${base}`;
+  git(repo, "fetch", "--no-tags", "origin", `+refs/heads/${base}:${ref}`);
+  const head = git(repo, "rev-parse", ref);
+  if (!branch) return { base: head }; // a task from before uploads
+  checkBranch(state.uploads, repo, branch);
+  const last = repositories[repo].branches[branch], there = git(repo, "ls-remote", "--refs", "origin", `refs/heads/${branch}`).split(/\s/)[0];
+  if (there && there !== last) refuse(`${branch} ${last ? "changed on the remote since factory last uploaded it" : "is on the remote, but this project never uploaded it: it is someone else's"}.`);
+  if (there) git(repo, "fetch", "--no-tags", "origin", `refs/heads/${branch}`);
+  return { base: head, last, there };
+}
+commands.upload = (args) => {
+  uploadOwner();
+  const project = currentProject(args.values.project);
+  withLock(project, () => {
+    const state = load(project), task = taskOf(state, args.positionals[0]), policy = state.uploads;
+    if (!policy) refuse("Set factory uploads first.");
+    if (args.values.branch !== undefined) refuse("factory upload takes no --branch: it pushes only the task's own branch.");
+    const { branch, base: start } = task, { message } = args.values, { repo } = homeOf(state, task.repo);
+    if (!branch || !start) refuse(`${task.id} has no upload branch or base (from before uploads). Add it again with --branch.`);
+    expectStatus(task, "approved");
+    if (!message || !new RegExp(policy.message).test(message.split(/\r?\n/)[0]) || ATTRIBUTION.test(message)) refuse("Message must match the first-line pattern and contain no agent or generated attribution.");
+    const name = git(repo, "config", "user.name"), email = git(repo, "config", "user.email");
+    if (!name || !email || ATTRIBUTION.test(`${name} ${email}`)) refuse("Git user.name and user.email must identify the person, without agent attribution.");
+    if (git(repo, "rev-parse", `factory/${task.id}`) !== task.reviewed) refuse("The task branch changed after review.");
+    const { base, last, there } = hostState(state, repo, branch), ref = `refs/heads/${branch}`;
+    if (!there && start === last && exec("git", ["-C", repo, "merge-base", "--is-ancestor", last, base]).code !== 0)
+      refuse(`${branch}, which ${task.id} started from, is gone from the remote. Add it again as a new task.`);
+    const url = git(repo, "remote", "get-url", "origin"), remoteHead = () => git(repo, "ls-remote", "--refs", url, ref).split(/\s/)[0], parent = there || base;
+    const merged = exec("git", ["-C", repo, "merge-tree", "--write-tree", `--merge-base=${start}`, parent, task.reviewed]);
+    if (merged.code !== 0) refuse(`The task does not apply cleanly. ${there ? `Add a follow-up: factory add <new task> --branch ${quote(branch)}` : `Run: factory sync ${task.id}`}${projectFlag(args.values)}`);
+    const index = path.join(stateDir(project), `upload-index-${process.pid}`), env = { ...process.env, GIT_INDEX_FILE: index };
+    let tree;
+    try {
+      must("git", ["-C", repo, "read-tree", merged.out.split("\n")[0]], { env });
+      must("git", ["-C", repo, "update-index", "--force-remove", "--", REPORT], { env });
+      tree = must("git", ["-C", repo, "write-tree"], { env });
+    } finally { fs.rmSync(index, { force: true }); }
+    if (tree === git(repo, "rev-parse", `${parent}^{tree}`)) refuse("The task has no changes to upload.");
+    const commit = must("git", ["-C", repo, "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", parent], {
+      input: message + "\n", env: { ...process.env, GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email } });
+    say(`Repository: ${repo}\nBranch: ${branch} (${there ? "existing" : "new"})\nMessage: ${message}\nAuthor: ${name} <${email}>\nFiles:\n${git(repo, "diff", "--name-status", "--no-renames", parent, commit)}`);
+    if (args.values.dry) return say(`Dry run: ${commit}; nothing pushed or recorded.`);
+    git(repo, "-c", "push.followTags=false", "-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no", url, `${commit}:${ref}`);
+    if (remoteHead() !== commit) refuse("Remote verification failed; upload was not recorded.");
+    mutate(project, (s) => { s.uploads.repositories[repo].branches[branch] = commit; taskOf(s, task.id).uploaded = branch; });
+    finishTask(project, task.id, `uploaded to ${branch}`);
+    say(`Uploaded ${task.id} to ${branch} (${commit}).`);
+  }, "merge.lock");
+};
+
 // ---- move: a project's commits, worktrees, tasks and manager session go into another repo
 
 const sessionDir = (repo) => path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude"), "projects", repo.replace(/[^a-zA-Z0-9]/g, "-"));
@@ -754,6 +864,7 @@ commands.move = ({ values, positionals: [from, to] }) => {
   const name = /^[a-z][a-z0-9-]{0,15}$/;
   if (!name.test(from ?? "") || !name.test(to ?? "") || from === to) refuse(`Usage: ${SELF} move <project> <existing repo in ${PROJECTS}>`);
   const state = load(from), source = state.repo, target = path.join(PROJECTS, to);
+  if (state.uploads) refuse("Turn uploads off before moving a project: factory uploads --none.");
   if (!fs.existsSync(path.join(target, ".git", "objects"))) refuse(`${target} isn't a git repository.`);
   const repo = fs.realpathSync(target), oldTrees = path.join(WORKSPACES, from), newTrees = path.join(WORKSPACES, to);
   if (fs.existsSync(stateDir(to)) || fs.existsSync(newTrees)) refuse(`"${to}" is already a factory project or has worktrees in ${newTrees}.`);
@@ -1643,6 +1754,8 @@ commands.add = ({ values, positionals: [id] }) => {
     const owner = chosenManager(s, values);
     if (owner !== LEAD) { runner.manager = owner; delete managerRef(s, owner).summary; }
     if (values.repo) { homeOf(s, values.repo); runner.repo = values.repo; }
+    if (s.uploads) checkBranch(s.uploads, homeOf(s, values.repo).repo, runner.branch = values.branch);
+    else if (values.branch !== undefined) refuse("--branch needs uploads on: factory uploads.");
     s.tasks.push({ id, title, ...runner, spec, after, status: "queued", rounds: 0, terminal: null, reviewer: null, reviewed: null, notes: null, since: Date.now() });
     s.status = "active";
   });
@@ -1667,7 +1780,12 @@ commands.start = ({ values, positionals: [id], rework }) => {
   }
   const dir = worktree(project, id);
   const at = homeOf(state, task.repo);
-  if (!fs.existsSync(dir)) git(at.repo, "worktree", "add", "-q", dir, "-b", `factory/${id}`, at.main);
+  if (!fs.existsSync(dir)) {
+    const host = state.uploads && hostState(state, at.repo, task.branch ?? refuse(`${id} has no upload branch. Add it again: ${SELF} add <new task> --branch <name>.`));
+    const base = host ? host.there || host.base : at.main;
+    git(at.repo, "worktree", "add", "-q", dir, "-b", `factory/${id}`, base);
+    if (host) mutate(project, (s) => Object.assign(taskOf(s, id), { base, follows: Boolean(host.there) }));
+  }
   const { terminal, outcome } = launch(project, id, "terminal", role, role.prompt, "working", {}, () => {
     if (!cut) return;
     if (live.has(task.terminal) && !cutOff(project, taskOf(load(project), id), "terminal")) refuse(`${id}'s worker is going again by itself. Nothing was stopped.`);
@@ -1707,7 +1825,7 @@ commands.submit = ({ values, positionals: [id] }) => {
   const merging = exec("git", ["-C", dir, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).code === 0;
   if (merging || exec("git", ["-C", dir, "diff", "--cached", "--quiet"]).code !== 0) git(dir, "commit", "-q", "-m", task.title);
   fs.writeFileSync(path.join(stateDir(project), `${id}.report.md`), report);
-  const ahead = Number(git(dir, "rev-list", "--count", `${homeOf(state, task.repo).main}..HEAD`));
+  const ahead = Number(git(dir, "rev-list", "--count", `${task.base ?? homeOf(state, task.repo).main}..HEAD`));
   if (!ahead) {
     finishTask(project, id, "No file changes.");
     return say(`${id} is done with no file changes. Its report:\n\n${report}`);
@@ -1770,16 +1888,21 @@ commands.rework = ({ values, positionals: [id, ...words] }) => {
 
 // Brings main into a task's worktree. Conflicts stay as markers for its worker.
 commands.sync = ({ values, positionals: [id] }) => {
-  const project = currentProject(values.project), state = load(project), { main } = homeOf(state, taskOf(state, id).repo);
+  const project = currentProject(values.project), state = load(project), task = taskOf(state, id), at = homeOf(state, task.repo);
+  // A follow-up started from our upload and stays on it; other tasks follow the base.
+  const host = state.uploads && hostState(state, at.repo, task.branch);
+  const main = host ? (task.follows && host.there) || host.base : at.main;
   expectStatus(taskOf(state, id), "changes", "approved");
   roomToRework(taskOf(state, id), liveTerminals().has(taskOf(state, id).terminal), values, ["sync", id]); // before main is merged in
   const dir = worktree(project, id);
   const r = exec("git", ["-C", dir, "merge", "--no-edit", main]);
   const files = git(dir, "diff", "--name-only", "--diff-filter=U");
   if (r.code !== 0 && !files) refuse(r.err || r.out);
-  commands.rework({ values, positionals: [id, files
+  if (task.base) mutate(project, (s) => { taskOf(s, id).base = main; });
+  commands.rework({ values, positionals: [id, (files
     ? `${main} was merged into your worktree and conflicts. Resolve the markers in: ${files.replace(/\n/g, ", ")}. Git metadata is read-only for you; just edit the files.`
-    : `${main} was merged into your worktree. Make sure your change still works with it, and run the checks.`] });
+    : `${main} was merged into your worktree. Make sure your change still works with it, and run the checks.`)
+    + (task.base ? `\nTask base: ${main}. Read with git diff ${main}...HEAD.` : "")] });
 };
 
 function finishTask(project, id, notes) {
@@ -1795,6 +1918,7 @@ function finishTask(project, id, notes) {
 commands.merge = (args) => withLock(currentProject(args.values.project), () => merge(args), "merge.lock");
 function merge({ values, positionals: [id] }) {
   const project = currentProject(values.project), state = load(project), task = taskOf(state, id);
+  if (state.uploads) refuse("Uploads are on: use factory upload; nothing merges into the base here.");
   expectStatus(task, "approved");
   const branch = `factory/${id}`, { repo, main, check } = homeOf(state, task.repo);
   if (git(repo, "rev-parse", branch) !== task.reviewed) refuse(`${branch} changed after its review.`);
@@ -1836,6 +1960,7 @@ commands.repo = ({ values, positionals: [id, dir] }) => {
   exclude(at.repo);
   mutate(project, (s) => {
     if (s.repos?.some((r) => r.id === id)) refuse(`${project} already has a repository "${id}".`);
+    if (s.uploads) { uploadClone(at.repo, project); s.uploads.repositories[at.repo] = blockPush(at.repo); }
     (s.repos ??= []).push({ id, ...at, check: values.check ?? null });
   });
   say(`Attached ${at.repo} on ${at.main}. Tasks for it: ${SELF} add <task> --repo ${id} ...`);
@@ -1862,7 +1987,7 @@ commands.edit = ({ values, positionals: [id] }) => {
   const spec = values["spec-file"] ? fs.readFileSync(values["spec-file"], "utf8") : values.spec;
   const after = values["no-after"] ? [] : values.after;
   const runner = [values.role, values.model, values.effort].some((v) => v !== undefined);
-  if (!runner && [values.title, spec, after, values.manager].every((v) => v === undefined)) refuse("Change what? --title, --role, --model, --effort, --spec, --spec-file, --after, --no-after or --manager.");
+  if (!runner && [values.title, spec, after, values.manager, values.branch].every((v) => v === undefined)) refuse("Change what? --title, --role, --model, --effort, --spec, --spec-file, --after, --no-after, --manager or --branch.");
   if ([values.title, spec].some((v) => v !== undefined && !v.trim())) refuse("A title or spec can't be empty.");
   const { task, retired } = mutate(project, (s) => {
     const task = taskOf(s, id);
@@ -1875,6 +2000,11 @@ commands.edit = ({ values, positionals: [id] }) => {
       task.after = after;
     }
     if (values.title !== undefined) task.title = values.title;
+    if (values.branch !== undefined) {
+      if (!s.uploads || task.base || task.runs) refuse("--branch needs uploads on and a task that has never started.");
+      checkBranch(s.uploads, homeOf(s, task.repo).repo, values.branch);
+      task.branch = values.branch;
+    }
     const moved = values.manager !== undefined && values.manager !== ownerOf(task);
     if (moved) {
       delete managerRef(s, values.manager).summary;
@@ -2019,7 +2149,8 @@ function describe(state, live, archived = false) {
   for (const t of state.tasks) {
     if (t.archived) continue;
     const address = agentOf(t), word = wordOf(live.get(address));
-    let next = NEXT[t.status]?.(t) ?? "";
+    let next = t.uploaded ? `uploaded to ${t.uploaded}` : t.status === "approved" && state.uploads
+      ? `factory ask: task ${t.id}, branch, message and summary; after the person says yes, Jiyu runs factory upload` : NEXT[t.status]?.(t) ?? "";
     if (t.status === "queued" && t.after.some((d) => taskOf(state, d).status !== "done")) next = `waits for ${t.after.join(", ")}`;
     const cut = address && live.has(address) && !t.launching ? cutOff(state.project, t, slotOf(t), live) : null;
     if (address && !live.has(address)) next = `agent gone: ${SELF} ${t.status === "review" ? "review" : "start"} ${t.id}`;
@@ -2029,7 +2160,7 @@ function describe(state, live, archived = false) {
     else if (t.status === "review" && RESTING.has(word)) next = `no verdict yet: hc read ${address} --lines 60`;
     if (hired.length && me && ownerOf(t) !== me) next = `${titleOf(managerRef(state, t.manager))}'s task`; // not the caller's to move
     else if (hired.length && !me) next = [`${titleOf(managerRef(state, t.manager))}'s`, next].filter(Boolean).join(": ");
-    lines.push(`- ${t.id} [${t.status}${address ? ` ${address} ${word ?? "starting"}` : ""}] ${t.title} (${runnerText(t)})${next ? ` -> ${next}` : ""}`);
+    lines.push(`- ${t.id} [${t.status}${address ? ` ${address} ${word ?? "starting"}` : ""}] ${t.title} (${runnerText(t)}${t.branch ? `, branch ${t.branch}` : ""})${next ? ` -> ${next}` : ""}`);
     if (t.status === "changes" && t.notes) lines.push(`  ${t.notes.replace(/\n/g, "\n  ")}`);
   }
   if (me) lines.push(...owed(state, me));
@@ -2112,7 +2243,7 @@ const HELP = `factory: a manager agent per project, with workers under it
   answer <text>                   answer a manager's question
 
 Used by the manager
-  add <task> --title t --role r --spec s | --spec-file f [--model m] [--effort e] [--after task]... [--repo id]
+  add <task> --title t --role r --spec s | --spec-file f [--model m] [--effort e] [--after task]... [--repo id] [--branch name]
   start <task> [--role r] [--model m] [--effort e]
                                   give it a worktree and an agent
                                   start, review and rework refuse when a plan is at its line; --anyway goes ahead
@@ -2122,7 +2253,11 @@ Used by the manager
   submit <task>                   commit its work and start a review
   review <task>                   start the review again
   rework <task> [text]            send it back (default: the reviewer's notes)
-  sync <task>                     bring main into its worktree
+  uploads [--base b --pattern regex --message regex | --none]
+                                  show, set or disable upload settings (person and Jiyu only)
+  upload <task> --message text [--dry]
+                                  push approved work as one commit to the task's branch (person and Jiyu only)
+  sync <task>                     bring main (uploads on: the base, or a follow-up's branch) into its worktree
   check ["command"] [--repo id]   what must pass before a merge
   merge <task>                    merge an approved task
   chat <text>                     write to the person, on Home: an answer to what they wrote, not a report
@@ -2184,8 +2319,9 @@ function main([command, ...argv]) {
   if (!Object.hasOwn(commands, command)) refuse(`No command "${command}". See: ${SELF} --help`);
   const text = { type: "string" }, flag = { type: "boolean" };
   const args = parseArgs({ args: argv, allowPositionals: true, options: {
-    project: text, base: text, brief: text, "brief-file": text, title: text, role: text, spec: text, "spec-file": text, after: { type: "string", multiple: true },
+    branch: text, message: text, pattern: text, dry: flag, project: text, base: text, brief: text, "brief-file": text, title: text, role: text, spec: text, "spec-file": text, after: { type: "string", multiple: true },
     notes: text, runs: text, workers: text, model: text, effort: text, manager: text, duty: text, repo: text, path: text, check: text, due: text, next: text, issue: text, sector: text, needs: flag, ready: flag, weakness: text, evidence: text, change: text, result: text, now: flag, anyway: flag, reset: flag, none: flag, "no-after": flag, done: flag, archived: flag, all: flag, background: flag, "no-open": flag, "no-check": flag, json: flag } });
+  uploadCommand = ["upload", "uploads"].includes(command);
   logCaller(command, args);
   commands[command](args);
 }
