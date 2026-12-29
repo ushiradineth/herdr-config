@@ -19,5 +19,4 @@ You are implementing one task in the project "{{project}}". Your current folder 
 When you are finished or stuck:
 
 1. Write {{report}} in this folder: what changed, what you ran and its result, and anything unfinished or uncertain.
-2. Run: hc send {{manager}} "{{id}} ready"
-3. Stop.
+2. {{last}}
