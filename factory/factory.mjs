@@ -1161,27 +1161,19 @@ const hasMail = () => { const home = loadHome(); return home.mail.length > 0 || 
 function sendNews(terminal, person = true) {
   const mail = changeHome((home) => {
     if (!person || !home.mail.length) return null;
-    return { messages: home.mail.splice(0), on: home.on };
+    return home.mail.splice(0);
   });
   if (mail) {
-    const text = `${NEWS} the person writes:\n${mail.messages.map((m) => m.text).join("\n\n")}\n\nAnswer them there: ${SELF} home say "..."`;
+    const text = `${NEWS} the person writes:\n${mail.map((m) => m.text).join("\n\n")}\n\nAnswer them there: ${SELF} home say "..."`;
     let sent = false;
     try {
       // Empty is explicit: removing it lets hc fall back to the calling process.
       const result = exec("hc", ["send", terminal, text], { env: { ...process.env, HC_TERMINAL_ID: "" } });
       sent = result.code === 0;
-      if (sent) {
-        const { turn, started } = JSON.parse(result.out);
-        changeHome((home) => {
-          if (home.on === mail.on && home.chat.at(-1)?.by === "person") {
-            home.on = started === true ? "jiyu" : null;
-            home.chatTurn = started === true ? { terminal, turn } : null;
-          }
-        });
-      }
+      if (sent) changeHome((home) => { home.on = "jiyu"; });
       return sent;
     } finally {
-      if (!sent) changeHome((home) => { home.mail.unshift(...mail.messages); });
+      if (!sent) changeHome((home) => { home.mail.unshift(...mail); });
     }
   }
   const { news, rung } = changeHome((home) => {
@@ -1192,7 +1184,10 @@ function sendNews(terminal, person = true) {
   const parts = [...news];
   if (list.length) parts.push(`Waiting for you on Home:\n${list.map((x) => `- Issue ${x.id}${x.urgent ? ", urgent" : ""}: ${nameOf(x)}`).join("\n")}\nPick one when it fits, urgent first: ${SELF} home take <n>`);
   if (!parts.length) return false;
-  if (exec("hc", ["send", terminal, `${NEWS}\n${parts.join("\n\n")}`]).code === 0) return true;
+  if (exec("hc", ["send", terminal, `${NEWS}\n${parts.join("\n\n")}`]).code === 0) {
+    changeHome((home) => { if (home.on === "jiyu") home.on = null; });
+    return true;
+  }
   changeHome((home) => {
     home.news.unshift(...news);
     for (const x of home.issues) if (x.inbox && rung.includes(x.id)) x.inbox.rung = false;
@@ -1208,14 +1203,10 @@ function deliver(now) {
   if (pid && exec("ps", ["-ww", "-o", "command=", "-p", String(pid)]).out.includes("jiyu deliver")) return;
   fs.writeFileSync(lock, String(process.pid));
   try {
-    while (hasMail() || loadHome().on === "jiyu") {
-      const live = liveTerminals(), terminal = loadJiyu()?.terminal, agent = live.get(terminal), home = loadHome(), thisTurn = home.chatTurn;
-      if (home.on === "jiyu" && (home.chatTurn?.terminal !== terminal || home.chatTurn?.turn !== agent?.turn || !agent)) {
-        changeHome((home) => { if (home.on === "jiyu" && home.chatTurn?.turn === thisTurn?.turn && home.chatTurn?.terminal === thisTurn?.terminal) home.on = null; });
-      }
-      if (!hasMail() && loadHome().on !== "jiyu") break;
-      if (!agent) return; // told when Jiyu starts
-      if (RESTING.has(wordOf(agent)) && hasMail() && sendNews(terminal)) continue;
+    while (hasMail()) {
+      const terminal = jiyuTerminal();
+      if (!terminal) return; // told when Jiyu starts
+      if (RESTING.has(wordOf(liveTerminals().get(terminal))) && sendNews(terminal)) continue;
       sleep(2000);
       exec("hc", ["wait", "--timeout", "540", terminal]);
     }

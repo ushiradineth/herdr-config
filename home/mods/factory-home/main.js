@@ -505,7 +505,7 @@ export default class FactoryHome extends View {
   // Jiyu took this issue and is working right now.
   isOn(x) {
     if (x.manager) return x.thread.at(-1)?.by === "person" && terminals().some((a) => a.address === x.manager.terminal && a.status === "working");
-    if (x.id === "jiyu") return this.page.on === "jiyu" && x.thread.at(-1)?.by === "person" && terminals().some((a) => a.address === this.page.chatTurn?.terminal && a.turn === this.page.chatTurn.turn && a.status === "working");
+    if (x.id === "jiyu") return this.page.on === "jiyu" && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
     return this.page.on === x.id && !x.hold && !x.summary && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
   }
 
