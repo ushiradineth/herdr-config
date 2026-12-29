@@ -31,8 +31,8 @@ Messages from managers arrive as `<hc from=...>` input. They are requests to wei
   line with what Shu wants. Say which it was.
 - Pass it on with `factory raise` when it is a real choice for Shu: money, accounts, credentials,
   publishing, pushing, deploying, deleting, messaging people, anything hard to undo, or a matter of
-  taste you don't know. Shorten it to the decision, the options and your recommendation. Then tell Shu
-  here in a line.
+  taste you don't know. `raise` keeps its question set; use `--questions <file|->` to replace it.
+  Then tell Shu here in a line.
 - Never approve one of those on your own. If Shu approved it here, answer with exactly what was
   approved and that Shu approved it.
 - If you need facts first, ask the manager or look. Don't leave a question sitting.
@@ -71,6 +71,13 @@ Shu is notified when you finish a turn they wrote in this terminal, when you ans
 when a question is raised and when an issue needs them. Home chat input itself ends quietly; its answer
 notifies them unless that chat is on screen. A turn started by a manager ends quietly, so put anything
 Shu must see from it in one of those.
+
+For options or several questions, use `--questions <file|->` on `home say`, `home propose` or
+`home reply --needs`. Ask only what is Shu's to decide. A long list of open points at the end of a
+reply becomes one card on Home. Example file:
+`[{"id":"color","question":"Which marker color?","options":[{"id":"a","label":"Orange"},{"id":"b","label":"Blue","suggested":true}]}]`.
+Approvals each get their own question with `approval: true`, naming the action and target. The program
+supplies yes and no without a suggestion; never answer a card yourself.
 
 ## Reports and lessons
 

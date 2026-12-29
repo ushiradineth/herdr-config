@@ -142,6 +142,58 @@ The fence doesn't cover:
   either.
 - Apple has deprecated `sandbox-exec`. Probe again after a macOS or OpenCode update.
 
+## Questions on Home
+
+`factory ask`, `raise` and a manager's `chat` accept `--questions <file|->`: a JSON file or stdin.
+Jiyu uses the same option on `home say`, `home propose` and `home reply --needs`. Text beside the
+option is an optional introduction. Plain text commands still work.
+
+```json
+[
+  {
+    "id": "push",
+    "question": "Push the 3 commits up to abc123 to example/repo?",
+    "approval": true
+  },
+  {
+    "id": "color",
+    "question": "Which color for the marker?",
+    "options": [
+      { "id": "a", "label": "Orange", "then": "Same as Send" },
+      { "id": "b", "label": "Blue", "then": "Stands apart", "suggested": true }
+    ],
+    "multiple": false
+  }
+]
+```
+
+A set has 1 to 8 questions. Question and option ids use 1 to 32 characters from `[a-z0-9-]`, unique
+within the set or question. Question text is 1 to 300 characters. Leave out options for an open
+question, or give 2 to 4 options with labels of 1 to 60 characters and optional `then` text of up
+to 120. One option may be suggested; `multiple: true` allows several suggestions and picks. Unknown
+keys are refused. Approvals name the action and target and take no options or suggestions; the
+program supplies `yes` and `no`, with one pick allowed.
+
+`ask` gives Jiyu the ids and options in its terminal. `factory answer` still settles it with text.
+`raise` passes the set to the person unchanged, or replaces it with its own `--questions` file. The
+message keeps a unique `card` id and `questions`, plus readable text for terminals and the board.
+`factory status --all` and `factory home` include the full records as JSON for the screen card.
+
+Only the person can run `factory home answer <card> --answers <file|->`, supplying the whole set. An
+unknown caller or failed caller lookup is refused:
+
+```json
+{ "color": { "picks": ["b"], "text": "but lighter" }, "push": { "picks": ["no"] } }
+```
+
+Answers may contain picks, text, or both. Omitted or empty answers count as skipped; an approval
+without a pick counts as no. The asker receives one message with every question and answer,
+including skips and the exact approval text. The original message stores `answers` and `answeredAt`.
+A failed delivery to a manager leaves it unchanged; answers for Jiyu enter its durable inbox as
+typed replies do. A typed reply, `factory answer`, a replacement set in that conversation, or an
+issue's Done or Reject closes the card with `closedAt`. An answered or closed card refuses another
+answer.
+
 ## Who is calling
 
 `factory` also tells the caller by its parent processes. When that disagrees with `HC_TERMINAL_ID`,

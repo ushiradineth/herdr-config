@@ -64,6 +64,151 @@ function must(cmd, args, options) {
 }
 const git = (cwd, ...args) => must("git", ["-C", cwd, ...args]);
 
+// ---- question cards: the message owns the set and its answer
+
+function readJSON(file, what) {
+  try { return JSON.parse(fs.readFileSync(file === "-" ? 0 : file, "utf8")); }
+  catch (e) { refuse(`${what}: ${e.message}`); }
+}
+function checkedQuestions(file) {
+  const set = readJSON(file, "Questions");
+  if (!Array.isArray(set) || set.length < 1 || set.length > 8) refuse("Questions: expected 1 to 8 questions.");
+  const ids = new Set();
+  return set.map((q, index) => {
+    const where = `Question ${object(q) && typeof q.id === "string" ? q.id : index + 1}`;
+    const bad = (why) => refuse(`${where}: ${why}.`);
+    const keys = (o, allowed) => { if (!object(o)) bad("expected an object"); for (const k of Object.keys(o)) if (!allowed.includes(k)) bad(`unknown key "${k}"`); };
+    const text = (v, min, max, label) => { if (typeof v !== "string" || v.trim().length < min || v.length > max) bad(`${label} must be ${min} to ${max} characters`); };
+    const id = (v) => { if (typeof v !== "string" || !/^[a-z0-9-]{1,32}$/.test(v)) bad("ids must be 1 to 32 characters, [a-z0-9-]"); };
+    keys(q, ["id", "question", "approval", "options", "multiple"]);
+    id(q.id);
+    if (ids.has(q.id)) bad("duplicate id");
+    ids.add(q.id);
+    text(q.question, 1, 300, "question");
+    for (const key of ["approval", "multiple"]) if (Object.hasOwn(q, key) && typeof q[key] !== "boolean") bad(`${key} must be a boolean`);
+    if (q.approval) {
+      if (Object.hasOwn(q, "options") || q.multiple) bad("approval takes no options or multiple picks; yes and no are supplied");
+      const action = /\b(push|publish|deploy|delete|remove|spend|pay|buy|purchase|send|message|email|text|post|transfer|donate)\b\s+(.+?)[?.!]*$/i.exec(q.question.replace(/\s+/g, " "));
+      if (!action || !/[a-z0-9]/i.test(action[2]) || /^(it|this|that|something|now|please)[?.!]*$/i.test(action[2])) bad("approval must name the action and target");
+      return { ...q, options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] };
+    }
+    if (Object.hasOwn(q, "options")) {
+      if (!Array.isArray(q.options) || q.options.length < 2 || q.options.length > 4) bad("expected 2 to 4 options");
+      const options = new Set();
+      for (const option of q.options) {
+        keys(option, ["id", "label", "then", "suggested"]);
+        id(option.id);
+        if (options.has(option.id)) bad(`duplicate option id "${option.id}"`);
+        options.add(option.id);
+        text(option.label, 1, 60, `option ${option.id} label`);
+        if (Object.hasOwn(option, "then")) text(option.then, 0, 120, `option ${option.id} then`);
+        if (Object.hasOwn(option, "suggested") && typeof option.suggested !== "boolean") bad(`option ${option.id} suggested must be a boolean`);
+      }
+      if (!q.multiple && q.options.filter((o) => o.suggested).length > 1) bad("only multiple allows several suggested options");
+    } else if (q.multiple) bad("multiple needs options");
+    return q;
+  });
+}
+const questionLines = (questions) => questions.map((q) => `${q.id}: ${q.question}${q.options ? `\n  ${q.options.map((o) => `${o.id}: ${o.label}${o.then ? ` — ${o.then}` : ""}${o.suggested ? " (suggested)" : ""}`).join("; ")}${q.multiple ? " (pick several)" : ""}` : ""}`).join("\n");
+function questionMessage(words, values, max, what = "A message") {
+  const intro = words.join(" ").trim();
+  if (values.questions === undefined) return { text: short(intro, max, what) };
+  if (intro.length > max) refuse(`${what} introduction is at most ${max} characters.`);
+  const questions = checkedQuestions(values.questions);
+  return { text: [intro, questionLines(questions)].filter(Boolean).join("\n"), introduction: intro, questions, card: randomUUID() };
+}
+const closeCards = (messages) => { for (const m of messages) if (m?.card && !m.closedAt && !m.answeredAt) m.closedAt = Date.now(); };
+const projectMessages = (s, id) => [...(s.chat ?? []).filter((m) => m.manager === id), (id === LEAD ? s : managerRef(s, id)).question].filter(Boolean);
+function answerSet(message, file) {
+  if (message.closedAt || message.answeredAt) refuse("Already answered.");
+  const input = readJSON(file, "Answers");
+  if (!object(input)) refuse("Answers: expected an object.");
+  const questions = new Map(message.questions.map((q) => [q.id, q]));
+  for (const [id, a] of Object.entries(input)) {
+    const q = questions.get(id), bad = (why) => refuse(`Question ${id}: ${why}.`);
+    if (!q) bad("not in this card");
+    if (!object(a)) bad("answer must be an object");
+    for (const key of Object.keys(a)) if (!["picks", "text"].includes(key)) bad(`unknown answer key "${key}"`);
+    if (Object.hasOwn(a, "text") && (typeof a.text !== "string" || a.text.length > 5000)) bad("text must be at most 5000 characters");
+    if (Object.hasOwn(a, "picks")) {
+      if (!Array.isArray(a.picks) || a.picks.some((p) => typeof p !== "string" || !q.options?.some((o) => o.id === p))) bad("picks must name this question's options");
+      if (new Set(a.picks).size !== a.picks.length) bad("duplicate picks");
+      if (!q.multiple && a.picks.length > 1) bad("pick at most one option");
+    }
+  }
+  const answers = Object.fromEntries(message.questions.map((q) => {
+    const a = input[q.id] ?? {}, skipped = !a.picks?.length && !a.text?.trim();
+    return [q.id, { ...a, ...(q.approval && !a.picks?.length ? { picks: ["no"] } : {}), ...(skipped ? { skipped: true } : {}) }];
+  }));
+  const text = message.questions.map((q) => {
+    const a = answers[q.id], picked = (a.picks ?? []).map((id) => `${id}: ${q.options.find((o) => o.id === id).label}`).join(", ");
+    return `${q.id}: ${JSON.stringify(q.question)}\n  ${[a.skipped ? "Skipped" : "", picked, a.text].filter(Boolean).join("; ")}${q.approval && !input[q.id]?.picks?.length ? " (no approval given)" : ""}`;
+  }).join("\n");
+  return { answers, answeredAt: Date.now(), text };
+}
+function closeIssueCards(id) {
+  const linked = (m) => m.card && String(m.issue) === String(id) && !m.closedAt && !m.answeredAt;
+  for (const project of projects()) {
+    const state = load(project);
+    if (!managersOf(state).some((m) => projectMessages(state, m.id).some(linked))) continue;
+    mutate(project, (s) => {
+      for (const manager of managersOf(s)) {
+        closeCards(projectMessages(s, manager.id).filter(linked));
+        const holder = manager.id === LEAD ? s : managerRef(s, manager.id);
+        if (holder.question?.card && String(holder.question.issue) === String(id)) holder.question = null;
+      }
+    });
+  }
+}
+function answerCard(card, file) {
+  if (isWorking() || isJiyu()) refuse("Only the person answers a card.");
+  let found;
+  try { found = processCaller(); } catch { refuse("Only the person answers a card. Caller lookup failed; nothing changed."); }
+  if (found.name !== "person") refuse("Only the person answers a card. Use Home or a terminal without an agent.");
+  if (!card) refuse("Pass a card id.");
+  if (!file) refuse("Pass --answers <file|->.");
+  for (const project of projects()) {
+    const state = load(project), message = managersOf(state).flatMap((m) => projectMessages(state, m.id).map((q) => ({ ...q, manager: m.id }))).find((m) => m.card === card);
+    if (!message) continue;
+    const text = mutate(project, (s) => {
+      const messages = projectMessages(s, message.manager), asked = messages.find((m) => m.card === card);
+      const holder = message.manager === LEAD ? s : managerRef(s, message.manager);
+      if (holder.question?.card === card && holder.question.with === "jiyu") refuse("This question is with Jiyu. Raise it first.");
+      const { text, ...answer } = answerSet(asked, file), manager = managerRef(s, message.manager);
+      if (!liveTerminals().has(manager.terminal)) refuse(`${titleOf(manager)} isn't running.`);
+      if (exec("hc", ["send", manager.terminal, `${NEWS} the person answers your question:\n${text}\n\nAnswer them on Home, if it needs one: ${SELF} chat "..."`], { timeout: 20000 }).code !== 0) refuse(`${titleOf(manager)} can't take a message now. Nothing changed.`);
+      for (const m of messages) if (m.card === card) Object.assign(m, answer);
+      closeCards(messages);
+      if (holder.question?.with !== "jiyu") holder.question = null;
+      chatted(s, message.manager, "person", text);
+      return text;
+    });
+    alsoJiyu(`The person answered ${project}'s question:\n${text}`);
+    return say("Sent.");
+  }
+  const result = changeHome((home) => {
+    const issue = home.issues.find((i) => i.thread.some((m) => m.card === card));
+    const messages = issue ? issue.thread : home.chat, message = messages.find((m) => m.card === card);
+    if (!message) refuse(`No card "${card ?? ""}".`);
+    const { text, ...answer } = answerSet(message, file);
+    Object.assign(message, answer);
+    closeCards(messages);
+    if (issue) {
+      toJiyu(issue);
+      issue.thread.push({ by: "person", text, at: Date.now() });
+      if (issue.status === "review") issue.status = "jiyu";
+      Object.assign(issue, { needs: false, ready: false });
+    } else {
+      const reply = { by: "person", text, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
+      home.chat = [...home.chat, reply].slice(-200);
+      home.mail.push(reply);
+    }
+    return { now: issue?.urgent };
+  });
+  if (hasMail()) deliverLater(result.now);
+  say("Home updated.");
+}
+
 // ---- state: one file per project, changed only inside mutate()
 
 const stateDir = (project) => path.join(STATE, project);
@@ -1240,7 +1385,12 @@ function issueOf(home, id, ...allowed) {
   if (!wanted.includes(issue.status)) refuse(`Issue ${id} is "${issue.status}"; this needs ${wanted.join(" or ")}.`);
   return issue;
 }
-const write = (issue, by, words) => { const text = short(words.join(" "), by === "person" ? 5000 : 1000, "A message"); issue.thread.push({ by, text, at: Date.now() }); return text; };
+const write = (issue, by, words, values = {}) => {
+  const message = questionMessage(words, values, by === "person" ? 5000 : 1000);
+  if (message.card || by === "person") closeCards(issue.thread);
+  issue.thread.push({ by, ...message, at: Date.now() });
+  return message.text;
+};
 // Pictures the person pasted on Home. They go when their issue is put away.
 const IMAGES = path.join(STATE, "images");
 // So do those no issue shows that never got sent, after a day.
@@ -1320,7 +1470,9 @@ function doneIssue(id, seen) {
     handed = issue.status === "handed";
     const offered = issue.ready || null;
     if (!isJiyu()) toJiyu(issue);
+    closeCards(issue.thread);
     complete(home, issue, null, issue.inbox);
+    closeIssueCards(issue.id);
     Object.assign(issue, { offered });
     happened(issue, "done");
     return issue;
@@ -1337,6 +1489,8 @@ function rejectIssue(id) {
   const issue = changeHome((home) => {
     const issue = issueOf(home, id, "jiyu", "review", "waiting", "handed");
     if (["waiting", "handed"].includes(issue.status) && !issue.hold) refuse(`Issue ${id} is accepted. Put it on hold first.`);
+    closeCards(issue.thread);
+    closeIssueCards(issue.id);
     const had = { ...issue };
     Object.assign(issue, { status: "archived", hold: false, inbox: null });
     leave(home, issue);
@@ -1353,9 +1507,11 @@ function rejectIssue(id) {
   say(`Issue ${id} is rejected.${told}`);
 }
 const HOME = {
-  say: (home, words) => {
-    const by = isJiyu() ? "jiyu" : "person", text = short(words.join(" "), by === "jiyu" ? 2000 : 5000, "A message");
-    const message = { by, text, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
+  say: (home, words, values) => {
+    const by = isJiyu() ? "jiyu" : "person";
+    const content = questionMessage(words, values, by === "jiyu" ? 2000 : 5000);
+    if (content.card || by === "person") closeCards(home.chat);
+    const message = { by, ...content, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
     home.chat = [...home.chat, message].slice(-200);
     if (by === "person") { home.mail.push(message); return { ring: true }; }
     if (home.on === "jiyu") home.on = null;
@@ -1368,19 +1524,21 @@ const HOME = {
     if (by === "person") { toJiyu(issue, 0); return { ring: true }; }
     return `Issue ${id} added.`;
   },
-  propose: (home, [id, ...words], { project, title }) => {
+  propose: (home, [id, ...words], values) => {
+    const { project, title } = values;
     const issue = issueOf(home, id, "jiyu", "review");
     const name = title === undefined ? undefined : shortTitle(title);
     if (project) load(project);
     expectRead(issue);
-    write(issue, "jiyu", words);
+    write(issue, "jiyu", words, values);
     if (name !== undefined) issue.title = name;
     leave(home, issue);
     Object.assign(issue, { project: project ?? issue.project, status: "review" });
     return "On Home for the person to accept, reject or answer.";
   },
   // A message in an issue. The person's hands a proposal back to Jiyu; --needs says Jiyu's needs their answer, --ready that it is theirs to try.
-  reply: (home, [id, ...words], { needs, ready, title }) => {
+  reply: (home, [id, ...words], values) => {
+    const { needs, ready, title } = values;
     const issue = issueOf(home, id, ...OPEN, "complete");
     const name = title === undefined ? undefined : shortTitle(title);
     if (issue.summary) refuse(`Issue ${id} is complete. Open a new one.`);
@@ -1388,7 +1546,7 @@ const HOME = {
       expectRead(issue);
       if (needs && ready) refuse("Pass --needs for a question or --ready for something to try, not both.");
       if ((needs || ready) && !["waiting", "handed", ...(needs ? ["complete"] : [])].includes(issue.status)) refuse("--needs and --ready are for an accepted issue. Before that: home propose.");
-      const text = write(issue, "jiyu", words);
+      const text = write(issue, "jiyu", words, values);
       if (name !== undefined) issue.title = name;
       if (needs || ready) Object.assign(issue, { needs: true, ready: ready ? text : false });
       leave(home, issue);
@@ -1486,7 +1644,9 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
     return say(JSON.stringify({ ...home, jiyu: loadJiyu()?.terminal ?? null, sections: sections.map((id) => ({ id, title: titles[id] ?? SECTIONS[id] })) }, null, 2));
   }
   // An approval here counts as the person's, so an agent of a factory can't give one.
+  if (what === "answer") return answerCard(words[0], values.answers);
   if (isWorking()) refuse("Home is the person's and Jiyu's. Use: report, learn, measure or ask.");
+  if (values.questions !== undefined && (!isJiyu() || (what === "reply" && !values.needs))) refuse("Questions on Home are for Jiyu's say, propose or reply --needs.");
   if (what === "hand") return handOver(words, values);
   if (what === "done") return doneIssue(...words);
   if (what === "hold" || what === "resume") return holdIssue(words[0], what === "hold");
@@ -1668,7 +1828,7 @@ function processCaller() {
 
 function logCaller(command, args) {
   const subcommand = command === "home" ? args.positionals[0] : null;
-  if (command === "home" ? ![...Object.keys(HOME), "hand", "hold", "resume", "reject", "done"].includes(subcommand)
+  if (command === "home" ? ![...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer"].includes(subcommand)
     : !["chat", "allow", "deny", "answer", "tell", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) && args.values.sector === undefined) return;
   try {
     let found;
@@ -1677,7 +1837,7 @@ function logCaller(command, args) {
     const claimed = terminal ? found.terminal === terminal ? found : identityAt(terminal, new Map()) : { name: "person" };
     if (found.name !== "unknown" && found.name === claimed.name) return;
     const registered = found.name === "jiyu" || Boolean(found.project);
-    const wouldRefuse = registered && (["allow", "deny"].includes(command)
+    const wouldRefuse = command === "home" && subcommand === "answer" ? found.name !== "person" : registered && (["allow", "deny"].includes(command)
       || ((command === "home" || command === "sector" || args.values.sector !== undefined) && found.name !== "jiyu")
       || (command === "chat" && !(found.project === currentProject(args.values.project) && caller(load(found.project), found.terminal))));
     const dir = `${STATE}-callers`, file = path.join(dir, "log.jsonl");
@@ -1868,32 +2028,48 @@ commands.raise = ({ values, positionals: words }) => {
     const id = chosenManager(s, values), holder = id === LEAD ? s : managerRef(s, id);
     if (!holder.question) refuse(`${id} of ${s.project} has no open question.`);
     const { with: _, ...question } = holder.question;
-    holder.question = { ...question, text: words.join(" ") || question.text, at: Date.now() };
-    chatted(s, id, "manager", holder.question.text, holder.question.at);
+    let content = question;
+    if (values.questions !== undefined) {
+      content = questionMessage(words, values, Infinity);
+      closeCards(projectMessages(s, id));
+    } else if (words.length) {
+      content = question.questions ? { ...question, introduction: words.join(" "), text: `${words.join(" ")}\n${questionLines(question.questions)}` } : { ...question, text: words.join(" ") };
+    }
+    holder.question = { ...content, ...(question.issue ? { issue: question.issue } : {}), at: Date.now() };
+    const existing = s.chat?.find((m) => m.card && m.card === content.card);
+    if (existing) { Object.assign(existing, holder.question); delete existing.with; } else chatted(s, id, "manager", holder.question.text, holder.question.at, holder.question);
   });
   say("On the board for the person. Their answer goes straight to the manager.");
 };
 
 // The person and a manager, on Home. The project keeps what they said; Jiyu reads along with the next news.
-const chatted = (s, manager, by, text, at = Date.now()) => { s.chat = [...(s.chat ?? []), { by, manager, text, at }].slice(-200); };
+const chatted = (s, manager, by, text, at = Date.now(), content = {}) => { s.chat = [...(s.chat ?? []), { ...content, by, manager, text, at }].slice(-200); };
 const alsoJiyu = (text) => changeHome((home) => { home.news.push(text); });
 commands.chat = ({ values, positionals: words }) => {
   const project = currentProject(values.project), state = load(project), me = caller(state), id = me ?? values.manager ?? LEAD, manager = managerRef(state, id);
   if (me) {
-    const text = short(words.join(" "), 2000, "A message");
-    mutate(project, (s) => chatted(s, id, "manager", text));
+    const content = questionMessage(words, values, 2000), { text } = content;
+    mutate(project, (s) => {
+      if (content.card) { closeCards(projectMessages(s, id)); const holder = id === LEAD ? s : managerRef(s, id); holder.question = null; }
+      chatted(s, id, "manager", text, Date.now(), content);
+    });
     alsoJiyu(`${project}'s ${titleOf(manager)} wrote to the person: ${text}`);
     return say("On Home for the person. Their answer arrives as your next message.");
   }
   if (isJiyu() || isWorking()) refuse(`This is between the person and a manager. Use: ${SELF} tell --project ${project} "..."`);
-  const text = short(words.join(" "), 5000, "A message"), asked = (id === LEAD ? state : manager).question, answers = asked && asked.with !== "jiyu";
-  if (!liveTerminals().has(manager.terminal)) refuse(`${titleOf(manager)} isn't running.`);
-  if (exec("hc", ["send", manager.terminal, `${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${text}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`], { timeout: 20000 }).code !== 0) refuse(`${titleOf(manager)} can't take a message now: its terminal waits for something. Look there first.`);
-  mutate(project, (s) => {
+  if (values.questions !== undefined) refuse("Only a manager asks questions in this chat.");
+  const text = short(words.join(" "), 5000, "A message");
+  const asked = mutate(project, (s) => {
+    const manager = managerRef(s, id), holder = id === LEAD ? s : manager, asked = holder.question;
+    const answers = asked && (asked.with !== "jiyu" || asked.card);
+    if (!liveTerminals().has(manager.terminal)) refuse(`${titleOf(manager)} isn't running.`);
+    if (exec("hc", ["send", manager.terminal, `${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${text}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`], { timeout: 20000 }).code !== 0) refuse(`${titleOf(manager)} can't take a message now: its terminal waits for something. Look there first.`);
+    closeCards(projectMessages(s, id));
     chatted(s, id, "person", text);
-    if (answers) (id === LEAD ? s : managerRef(s, id)).question = null;
+    if (answers) holder.question = null;
+    return answers ? asked : null;
   });
-  alsoJiyu(`The person ${answers ? `answered ${project}'s ${titleOf(manager)}, who asked: ${asked.text}\nTheir answer` : `wrote to ${project}'s ${titleOf(manager)}`}: ${text}`);
+  alsoJiyu(`The person ${asked ? `answered ${project}'s ${titleOf(manager)}, who asked: ${asked.text}\nTheir answer` : `wrote to ${project}'s ${titleOf(manager)}`}: ${text}`);
   say("Sent.");
 };
 
@@ -2435,14 +2611,15 @@ commands.limit = ({ values }) => {
 };
 
 commands.ask = ({ values, positionals: words }) => {
-  const text = words.join(" ") || refuse("Ask what?");
+  const content = values.questions === undefined ? { text: words.join(" ") || refuse("Ask what?") } : questionMessage(words, values, Infinity, "A question"), { text } = content;
   const project = currentProject(values.project), issueId = messageIssue(load(project), values), jiyu = jiyuTerminal();
   const id = mutate(project, (s) => {
-    const id = chosenManager(s, values), question = { text, at: Date.now(), ...(issueId ? { issue: Number(issueId) } : {}), ...(jiyu ? { with: "jiyu" } : {}) };
+    const id = chosenManager(s, values), question = { ...content, at: Date.now(), ...(issueId ? { issue: Number(issueId) } : {}), ...(jiyu ? { with: "jiyu" } : {}) };
     if (issueId && !s.handed?.some((x) => String(x.issue) === issueId)) refuse(`Issue ${issueId} isn't with ${project}. Use --issue <held issue>, or --task <linked task>.`);
-    if ((id === LEAD ? s : managerRef(s, id)).question) refuse(`Your last question is still open, and a new one would replace it. Wait for the answer, or clear it with ${SELF} answer and ask both together.`);
+    if (!content.card && (id === LEAD ? s : managerRef(s, id)).question) refuse(`Your last question is still open, and a new one would replace it. Wait for the answer, or clear it with ${SELF} answer and ask both together.`);
+    if (content.card) closeCards(projectMessages(s, id));
     if (id === LEAD) s.question = question; else managerRef(s, id).question = question;
-    if (!jiyu) chatted(s, id, "manager", text, question.at);
+    if (!jiyu || content.card) chatted(s, id, "manager", text, question.at, question);
     return id;
   });
   const who = titleOf(managerRef(load(project), id)), which = `--project ${project}${id === LEAD ? "" : ` --manager ${id}`}`;
@@ -2450,15 +2627,19 @@ commands.ask = ({ values, positionals: words }) => {
   if (jiyu && !sent) mutate(project, (s) => {
     const { question } = id === LEAD ? s : managerRef(s, id);
     delete question.with;
-    chatted(s, id, "manager", text, question.at);
+    if (!content.card) chatted(s, id, "manager", text, question.at);
+    else { const message = s.chat.find((m) => m.card === content.card); if (message) delete message.with; }
   });
   say(`${sent ? "Jiyu has it. Jiyu answers for the person where they have already decided, and passes the rest on to them." : "Shown on the board."} End your turn now; the answer arrives as your next message.`);
 };
 
 commands.answer = ({ values, positionals: words }) => {
   const project = currentProject(values.project), state = load(project), text = words.join(" "), id = chosenManager(state, values);
-  if (text) must("hc", ["send", managerRef(state, id).terminal, `${isJiyu() ? "From Jiyu: " : ""}${text}`]);
-  mutate(project, (s) => { if (id === LEAD) s.question = null; else managerRef(s, id).question = null; });
+  mutate(project, (s) => {
+    if (text) must("hc", ["send", managerRef(s, id).terminal, `${isJiyu() ? "From Jiyu: " : ""}${text}`]);
+    closeCards(projectMessages(s, id));
+    if (id === LEAD) s.question = null; else managerRef(s, id).question = null;
+  });
   say(text ? "Sent." : "Cleared.");
 };
 
@@ -2643,13 +2824,16 @@ Used by Jiyu
   allow|deny <terminal> <key>     the person's answer to it
   raise --project p [text]        pass a manager's question to the person
   home                            what the dashboard beside Jiyu holds, as JSON
-  home say <text>                 chat with Jiyu on Home
+  home say [text] [--questions <file|->]
+                                  chat with Jiyu on Home; Jiyu can ask a set
+  home answer <card> --answers <file|->
+                                  the person answers the whole set once, as JSON
   home brief <text> | --none      the briefing: a few lines of Markdown
   home issue <text> [--due "2027-01-31 09:00"]
                                   open an issue
-  home propose <n> <text> [--project p] [--title "..."]
+  home propose <n> [text] [--questions <file|->] [--project p] [--title "..."]
                                   your thoughts and plan, for the person to accept or reject
-  home reply <n> <text> [--needs | --ready] [--title "..."]
+  home reply <n> [text] [--needs [--questions <file|->] | --ready] [--title "..."]
                                   write in it; --needs: it can't go on without the person;
                                   --ready: finished, for them to try and press Done
   home take <n>                   pick up an issue from your inbox: what is new in it, and what to do.
@@ -2674,6 +2858,9 @@ Used by Jiyu
 Used by reviewers
   verdict <task> approve|changes --notes "..."
 
+ask, raise and a manager's chat take --questions <file|-> (JSON, 1–8 questions).
+With questions, text is an optional introduction. Plain text still works.
+
 new and adopt take --title "..." for the manager's job title.
 Every command but new, adopt, open, move: [--project name] outside the project's folders.
 Commands act as the manager whose terminal they run in, else as the lead: [--manager id].
@@ -2685,7 +2872,9 @@ function main([command, ...argv]) {
   const text = { type: "string" }, flag = { type: "boolean" };
   const args = parseArgs({ args: argv, allowPositionals: true, options: {
     branch: text, message: text, pattern: text, dry: flag, project: text, base: text, brief: text, "brief-file": text, title: text, role: text, spec: text, "spec-file": text, after: { type: "string", multiple: true },
-    notes: text, runs: text, workers: text, model: text, effort: text, manager: text, duty: text, repo: text, path: text, check: text, due: text, next: text, issue: text, "no-issue": text, task: text, also: flag, from: text, replaces: { type: "string", multiple: true }, sector: text, needs: flag, ready: flag, weakness: text, evidence: text, change: text, result: text, now: flag, anyway: flag, reset: flag, none: flag, detach: flag, "no-after": flag, done: flag, archived: flag, all: flag, background: flag, "no-open": flag, "no-check": flag, json: flag } });
+    questions: text, answers: text, notes: text, runs: text, workers: text, model: text, effort: text, manager: text, duty: text, repo: text, path: text, check: text, due: text, next: text, issue: text, "no-issue": text, task: text, also: flag, from: text, replaces: { type: "string", multiple: true }, sector: text, needs: flag, ready: flag, weakness: text, evidence: text, change: text, result: text, now: flag, anyway: flag, reset: flag, none: flag, detach: flag, "no-after": flag, done: flag, archived: flag, all: flag, background: flag, "no-open": flag, "no-check": flag, json: flag } });
+  if (args.values.questions !== undefined && !(["ask", "raise", "chat"].includes(command) || (command === "home" && ["say", "propose", "reply"].includes(args.positionals[0])))) refuse("--questions is for ask, raise, chat or Home questions.");
+  if (args.values.answers !== undefined && !(command === "home" && args.positionals[0] === "answer")) refuse("--answers is for home answer <card>.");
   uploadCommand = ["upload", "uploads"].includes(command);
   logCaller(command, args);
   commands[command](args);
