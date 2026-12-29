@@ -11,9 +11,6 @@ import { ACCENTS, withAccent } from "./lib/accent.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 
-// The pages shown over the session, and the mod that takes the keyboard on each.
-const PAGES = { factory: "factory-board", company: "factory-company" };
-
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -71,13 +68,8 @@ export default class FactoryStatus extends View {
     if (jiyu && terminals().some((x) => x.address === jiyu && x.state === "live")) {
       const pane = panes().find((p) => p.terminal === jiyu), zoomed = pane && panes().some((p) => p.tab === pane.tab && p.zoomed);
       showAgent(jiyu);
-      // An open conversation zooms the dashboard, and the zoom follows the focus. Home shows both. But a chat
-      // asked for from another page keeps the zoom: it goes back to the dashboard, which opens the chat.
-      if (zoomed) {
-        const dashboard = shared("factory.chat") && panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
-        if (dashboard) run("pane.focus", { pane: dashboard.pane });
-        else run("pane.zoom", { pane: pane.pane });
-      }
+      // An open conversation zooms the dashboard, and the zoom follows the focus. Home shows both.
+      if (zoomed) run("pane.zoom", { pane: pane.pane });
       // The dashboard comes back if someone closed it.
       if (pane && !panes().some((p) => p.tab === pane.tab && p.mod === "factory-home")) {
         run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
@@ -89,7 +81,7 @@ export default class FactoryStatus extends View {
     this.startingJiyu = true;
     exec(`${home()}/.local/bin/factory`, ["jiyu"], { timeout: 120000 })
       .then((r) => { if (r.code !== 0) throw new Error(r.stderr || r.stdout); showTerminal(); })
-      .catch((e) => { setShared("factory.chat", null); notify({ title: "Couldn't start Jiyu", body: String(e?.message ?? e).trim().slice(0, 200), level: "warning" }); })
+      .catch((e) => notify({ title: "Couldn't start Jiyu", body: String(e?.message ?? e).trim().slice(0, 200), level: "warning" }))
       .finally(() => { this.startingJiyu = false; });
   }
 
@@ -145,11 +137,10 @@ export default class FactoryStatus extends View {
       const settings = await exec(`${home()}/.local/bin/factory`, ["config"], { timeout: 20000 });
       if (settings.code !== 0) return;
       const { roles = {}, sectors = {} } = JSON.parse(settings.stdout);
-      const models = {}, waits = [], logos = {}, sector = {}, spaceOf = {}, questions = [];
+      const models = {}, waits = [], logos = {}, sector = {}, questions = [];
       for (const p of this.projects) {
         if (p.sector && p.manager?.space) sector[p.manager.space] = p.sector;
         if (p.logo && p.manager?.space) logos[p.manager.space] = p.logo;
-        if (p.manager?.space) spaceOf[p.project] = p.manager.space;
         for (const m of [{ ...p.manager, question: p.question }, ...(p.managers ?? [])]) {
           if (m.terminal) { models[m.terminal] = roles.manager?.model; waits.push(m.terminal); }
           if (!m.question || m.question.with === "jiyu") continue; // Jiyu's to settle first
@@ -173,7 +164,7 @@ export default class FactoryStatus extends View {
         if (last && !x.hold && (x.status === "review" || x.needs)) questions.push({ key: `issue/${x.id}`, title: x.status === "review" ? "Jiyu needs your call" : "Jiyu needs you", text: x.name, at: last.at });
       }
       const jiyu = await readTextFile(`${home()}/.local/state/factory/jiyu.json`).then(JSON.parse, () => null);
-      const next = { models, waits, logos, sectors, sector, spaceOf, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
+      const next = { models, waits, logos, sectors, sector, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
       if (JSON.stringify(next) !== JSON.stringify(shared("factory.status"))) setShared("factory.status", next);
       const asked = shared("factory.asked") ?? {};
       for (const q of questions) {
@@ -231,11 +222,11 @@ export default class FactoryStatus extends View {
   syncCenter(root, tab) {
     const strip = find(root, "center-tabs"), shows = find(root, "main-stack")?.active;
     if (!strip || checking()) return;
-    const open = docs().list.length > 0, want = (open || Boolean(focused()?.shown)) && !PAGES[shows];
+    const open = docs().list.length > 0, want = (open || Boolean(focused()?.shown)) && shows !== "factory";
     if (want === Boolean(strip.hidden)) run(want ? "layout.show" : "layout.hide", { id: "center-tabs" });
     if (shows === "viewer" && (!open || (this.tab && tab !== this.tab))) showTerminal();
     if (shows === "viewer" && this.shows !== "viewer") run("factory-changes.focus");
-    if (shows === "work" && (this.shows === "viewer" || PAGES[this.shows])) {
+    if (shows === "work" && ["viewer", "factory"].includes(this.shows)) {
       const pane = panes().find((p) => p.tab === tab && p.focused) ?? panes().find((p) => p.tab === tab);
       if (pane) run("pane.focus", { pane: pane.pane });
     }
@@ -269,14 +260,14 @@ export default class FactoryStatus extends View {
     const t = theme();
     const space = spaces().find((s) => s.active);
     const root = layout();
-    // Factory and Company are pages over the session.
-    const shows = find(root, "main-stack")?.active, page = PAGES[shows] ? shows : null;
+    // Factory is a page over the session.
+    const page = find(root, "main-stack")?.active === "factory" ? "factory" : null;
     const tab = space?.tabs.find((item) => item.active)?.id;
     // This bar stays visible while the sidebar is hidden, so it also sees native tab changes.
     if (page && this.page === page && tab && tab !== this.tab) {
       run("layout.select", { stack: "main-stack", child: "work" });
     } else if (page && this.page !== page && !checking()) {
-      run(`${PAGES[page]}.focus`);
+      run("factory-board.focus");
     }
     this.syncCenter(root, tab);
     this.page = page;
