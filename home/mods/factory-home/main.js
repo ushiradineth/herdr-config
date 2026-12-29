@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
-import { checking, exec, focused, home, panes, readTextFile, run, shared, setShared, terminals, theme, watchFolder, window } from "herdr";
+import { appHome, checking, exec, focused, home, panes, readTextFile, run, shared, setShared, terminals, theme, watchFolder, window } from "herdr";
 import { showAgent } from "./where.js";
 
 const DAY = 86400000;
@@ -70,8 +70,8 @@ const titleOf = (text) => wordsIn(text).split("\n").find((line) => line.trim()) 
 // Herdr draws pictures only from its own folder, so each one shown has a small copy there, named after its path.
 // Arguments: the folder, then a name and a path for each. Prints "name width height"; copies no longer shown go.
 const PREVIEWS = "data/factory-home/pictures";
-const DRAFTS = "data/factory-home/drafts.json";
-const SAVE_DRAFTS = 'umask 077; mkdir -p "$1" || exit; tmp=$(mktemp "$1/drafts.XXXXXX") || exit; printf %s "$2" > "$tmp" && mv "$tmp" "$1/drafts.json"';
+const DRAFTS = `${appHome()}/data/factory-home/drafts.json`;
+const SAVE_DRAFTS = 'umask 077; mkdir -p "${1%/*}" || exit; tmp=$(mktemp "${1%/*}/drafts.XXXXXX") || exit; printf %s "$2" > "$tmp" && mv "$tmp" "$1"';
 const previewOf = (path) => `${[...path].reduce((n, c) => (Math.imul(n, 31) + c.codePointAt(0)) >>> 0, 7).toString(36)}-${path.length}.png`;
 const MAKE_PREVIEWS = `umask 077; mkdir -p "$1" && cd "$1" || exit 1; shift; keep=" "
 size() { sips -g pixelWidth -g pixelHeight "$1" 2>/dev/null | awk '/pixel/ { printf " %s", $2 }'; }
@@ -102,6 +102,7 @@ export default class FactoryHome extends View {
     this.drafts = {};
     this.edited = new Set();
     this.draftsReady = checking();
+    this.draftError = "";
     this.previews = new Map(); // picture → { file, w, h }, its small copy
     this.looked = new Map(); // a path as pasted → the picture there, or null
     this.lookups = new Set(); // those still running
@@ -112,8 +113,9 @@ export default class FactoryHome extends View {
     cx.spawn(async (cx) => {
       try {
         const saved = JSON.parse(await readTextFile(DRAFTS) ?? "{}");
-        for (const [key, text] of Object.entries(saved)) if (typeof text === "string" && !this.edited.has(key)) this.drafts[key] = text;
-      } catch { /* no saved drafts yet */ }
+        if (!saved || typeof saved !== "object" || Array.isArray(saved) || Object.values(saved).some((text) => typeof text !== "string")) throw new Error("Invalid drafts file.");
+        for (const [key, text] of Object.entries(saved)) if (!this.edited.has(key)) this.drafts[key] = text;
+      } catch (e) { this.draftError = `${DRAFTS}: ${e?.message ?? e}`; }
       this.draftsReady = true;
       if (this.edited.size) await this.saveDrafts();
       this.reload(cx);
@@ -134,13 +136,13 @@ export default class FactoryHome extends View {
   }
 
   saveDrafts() {
-    if (!this.draftsReady || this.savingDrafts) return this.savingDrafts;
+    if (!this.draftsReady || this.draftError || this.savingDrafts) return this.savingDrafts;
     this.savingDrafts = (async () => {
       try {
         let text;
         do {
           text = JSON.stringify(this.drafts);
-          const r = await exec("/bin/sh", ["-c", SAVE_DRAFTS, "sh", `${home()}/.config/herdr-app/data/factory-home`, text]);
+          const r = await exec("/bin/sh", ["-c", SAVE_DRAFTS, "sh", DRAFTS, text]);
           if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         } while (text !== JSON.stringify(this.drafts));
       } catch (e) { this.error = String(e?.message ?? e); }
@@ -746,7 +748,7 @@ export default class FactoryHome extends View {
     }
     const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);
-    const error = this.error || this.loadError;
+    const error = this.draftError || this.error || this.loadError;
     const body = v_flex().w_full().px(18).pt(32).pb(16).gap(22) /* the pane's title shows over the top on hover */;
     let issues = null; // keeps to the bottom, whatever its place in the order
     if (error) body.child(div().w_full().whitespace_normal().text_size(12).text_color(t.blocked).child(error));
