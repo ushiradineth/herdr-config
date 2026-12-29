@@ -222,8 +222,11 @@ const runnerText = (task) => [task.repo && `in ${task.repo}:`, task.role, task.m
 function agentArgv(role, project, prompt, session) {
   if (role.cli === "claude") return ["claude", "--session-id", session, "--model", role.model, "--effort", role.effort, "--permission-mode", "auto",
     "--settings", claudeSettings(project), prompt];
+  // Near a usage limit Codex asks "switch to a cheaper model?". A message sent then
+  // would answer that question and the worker would silently change model, so hide it.
   if (role.cli === "codex") return ["codex", "--no-daemon", "-m", role.model, "-s", "workspace-write", "-a", "never",
-    "-c", `model_reasoning_effort="${role.effort}"`, "-c", "sandbox_workspace_write.network_access=true", prompt];
+    "-c", `model_reasoning_effort="${role.effort}"`, "-c", "sandbox_workspace_write.network_access=true",
+    "-c", "notice.hide_rate_limit_model_nudge=true", prompt];
   return refuse(`Unknown cli "${role.cli}" in config.json.`);
 }
 const fill = (name, values) => fs.readFileSync(path.join(HERE, "prompts", `${name}.md`), "utf8")
