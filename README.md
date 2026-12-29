@@ -103,6 +103,45 @@ The layout started as [realtonypark/herdr-factory](https://github.com/realtonypa
   there. An agent stopped mid-task leaves only the notice "Usage limit reached": if a Claude Code
   update rewords it, that agent looks finished again.
 
+## Free model (trial)
+
+The `free` role runs a task on OpenCode 2 with a free model, for small tasks in public repositories
+only: free models may train on what they see. factory refuses a model for OpenCode whose id doesn't
+end in `-free`, and no account or login is used. No plan limits apply to it. macOS only.
+
+No project may use it until you name it. Put your public projects in `factory/config.local.json`:
+
+```json
+{ "roles": { "free": { "projects": ["my-public-project"] } } }
+```
+
+Any role can carry such a `projects` list: only those projects can use it, and a role without one is
+open to all. The local list replaces the one in `config.json`. A project that isn't listed is
+refused at `add`, `edit`, `start` and `rework`, and its manager isn't told of the role; a running
+manager sees a change to the list when it is next started. Taking a project off doesn't stop its
+running agents: use `factory stop`. A listed project's attached repositories are included.
+
+The whole agent runs under one `sandbox-exec` profile (`fenced` in `factory.mjs`). It writes only
+its worktree and a private temp and home folder (`~/.local/state/factory-fence/<project>/<task>`,
+removed on merge or drop). It reads those, the repository's `.git` and system folders. Its
+environment is built from nothing: no ssh agent, credentials or `hc`. So it can't report "ready";
+`factory wait` and `status` see it stop.
+
+The fence doesn't cover:
+
+- The internet is open. The agent can send anything it can read: the worktree, all of `.git`
+  (unpushed branches, stashes, remote addresses), and the Nix store and `/etc`, which hold some of
+  your settings.
+- On this Mac, your TCP servers that listen when the agent starts are refused. Servers started
+  later, other users' servers and other machines aren't.
+- What it writes is read and run outside the fence, by the reviewer and the merge check. Review is
+  the gate.
+- Don't `hc keep` its terminal: a kept terminal restarts with a command the program in it supplies,
+  outside the fence.
+- It can't make or change a `.git`, so tests that run `git init` fail there. Nix doesn't work there
+  either.
+- Apple has deprecated `sandbox-exec`. Probe again after a macOS or OpenCode update.
+
 ## Who is calling
 
 `factory` also tells the caller by its parent processes. When that disagrees with `HC_TERMINAL_ID`,

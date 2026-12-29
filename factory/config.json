@@ -14,6 +14,7 @@
     "haiku": { "cli": "claude", "model": "haiku", "effort": "medium", "prompt": "worker", "use": "small, fully specified edits and docs" },
     "sonnet": { "cli": "claude", "model": "sonnet", "effort": "high", "prompt": "worker", "standsIn": "codex", "use": "hard or open-ended implementation when Codex is used up" },
     "luna": { "cli": "codex", "model": "gpt-6-luna", "effort": "medium", "prompt": "worker", "use": "clear, contained features and tests" },
-    "sol": { "cli": "codex", "model": "gpt-6.1-sol", "effort": "medium", "prompt": "worker", "use": "hard, cross-cutting or ambiguous implementation" }
+    "sol": { "cli": "codex", "model": "gpt-6.1-sol", "effort": "medium", "prompt": "worker", "use": "hard, cross-cutting or ambiguous implementation" },
+    "free": { "cli": "opencode", "model": "opencode/deepseek-v4.1-flash-free", "effort": "medium", "prompt": "worker", "projects": [], "use": "trial: small tasks in public repositories only; free models may train on the code" }
   }
 }
