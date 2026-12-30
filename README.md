@@ -61,6 +61,11 @@ The root `.gitignore` allows named root files, `licenses/`, `home/`, and only `c
 entry directly in `factory/`. `home/.gitignore` controls `home/`, including files in our mods and
 layouts. Unknown files directly in `home/`, `home/data/` and local configuration stay ignored.
 
+`"pushes": ["my-project"]` lets the managers of the listed projects run exactly
+`git push origin main` in the project's repository without a permission prompt. Every other push
+still asks, as do workers, reviewers and Jiyu. A running manager gets an added project at its next
+start; a removed one asks again at once.
+
 ## Checks and mod development
 
 Run the repository checks with:

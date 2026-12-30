@@ -403,15 +403,48 @@ ${listening().map((port) => `(deny network-outbound (remote ip "localhost:${port
     profile, ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...command];
 }
 
-function claudeSettings(project, extra = {}) {
+// "pushes": ["name"] lets that project's managers run a plain `git push origin main` without the prompt.
+// An ask rule beats any allow, so for them a hook takes the place of the rule.
+const mayPush = (project) => Array.isArray(config.pushes) && config.pushes.includes(project);
+function pushHook(project) {
+  const ask = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "The push check failed." } });
+  const command = `answer=$(${quote(path.join(HERE, "factory.mjs"))} push-gate ${quote(project)}) || answer=${quote(ask)}; [ -z "$answer" ] || printf '%s\\n' "$answer"`;
+  // Monitor runs shell commands too. A hook that hangs blocks; disableAllHooks in a repository's settings would drop it.
+  return { disableAllHooks: false, hooks: { PreToolUse: [{ matcher: "Bash|Monitor", hooks: [{ type: "command", command, timeout: 30, onFailure: "block" }] }] } };
+}
+// Whether `git push origin main` run in cwd only sends the project's own main to its one origin.
+function plainPush(repo, cwd) {
+  const run = (dir, ...args) => exec("git", ["-C", dir, ...args], { timeout: 5000 });
+  const top = run(cwd, "rev-parse", "--show-toplevel");
+  if (top.code !== 0 || top.out !== fs.realpathSync(repo)) return false;
+  // git config exits 1 for a key that isn't set; anything else but 0 is a config it can't read.
+  const setting = (...args) => {
+    const r = run(repo, "config", ...args);
+    return r.code <= 1 ? r.out : refuse(`git config: ${r.err}`);
+  };
+  const on = (key) => setting("--type=bool", "--get", key) === "true";
+  // Without a branch main, the same words push a tag of that name.
+  if (run(repo, "show-ref", "--verify", "--quiet", "refs/heads/main").code !== 0) return false;
+  const url = setting("--get-all", "remote.origin.url"), [fetches, pushes] = [[], ["--push"]].map((f) => run(repo, "remote", "get-url", ...f, "--all", "origin").out);
+  // pushurl and pushInsteadOf send it elsewhere, a second url sends it twice.
+  if (!url || !pushes || fetches !== pushes || pushes.includes("\n")) return false;
+  if (setting("--get-regexp", "^(remote\\.origin\\.(pushurl|push|receivepack|vcs)|push\\.pushoption)$")) return false;
+  if (on("remote.origin.mirror") || on("push.followTags") || on("submodule.recurse")) return false;
+  if (["on-demand", "only"].includes(setting("--get", "push.recurseSubmodules"))) return false;
+  // With push.default=upstream, main goes to whatever branch it tracks.
+  const tracked = setting("--get-all", "branch.main.merge");
+  return !(["upstream", "tracking"].includes(setting("--get", "push.default")) && tracked && tracked !== "refs/heads/main");
+}
+function claudeSettings(project, extra = {}, { manager = false } = {}) {
+  const pushes = manager && mayPush(project);
   // Claude Code hands its status line the plan's limits; the shell keeps a failure here out of the session.
   const record = `${quote(path.join(HERE, "factory.mjs"))} limits record 2>/dev/null || true`;
   return JSON.stringify({ permissions: {
     allow: ["Bash(factory *)", "Bash(hc read *)", "Bash(hc send *)", "Bash(hc get *)", "Bash(hc ls *)"],
-    ask: ["Bash(git push *)", "Bash(gh *)", "Bash(npm publish *)", "Bash(pnpm publish *)", "Bash(vercel *)", "Bash(wrangler *)"],
+    ask: [...(pushes ? [] : ["Bash(git push *)"]), "Bash(gh *)", "Bash(npm publish *)", "Bash(pnpm publish *)", "Bash(vercel *)", "Bash(wrangler *)"],
     additionalDirectories: [path.join(WORKSPACES, project), stateDir(project), IMAGES],
     ...extra,
-  }, statusLine: { type: "command", command: record } });
+  }, statusLine: { type: "command", command: record }, ...(pushes && pushHook(project)) });
 }
 // What runs a task: its role, with the model and effort set on the task itself if any.
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
@@ -806,6 +839,21 @@ commands.limits = ({ positionals: [what] }) => {
   if (what === "record") { try { record(); } catch {} return; }
   if (what) refuse(`Usage: ${SELF} limits`);
   say(limitsText());
+};
+
+// The PreToolUse hook of a manager listed in "pushes". It stays silent for anything that isn't a push;
+// failing, the shell around it asks.
+commands["push-gate"] = ({ positionals: [project] }) => {
+  const { tool_name: tool, tool_input: input, cwd, agent_id: subagent } = JSON.parse(fs.readFileSync(0, "utf8"));
+  // Monitor can watch a socket instead of running a command.
+  if (tool === "Monitor" && input.command === undefined) return;
+  // Quotes and backslashes don't hide a word from the shell, so they don't from this.
+  const words = input.command.replace(/\\\r?\n/g, "").replace(/['"\\]/g, "");
+  if (!/\bgit\b/i.test(words) || !/\bpush\b/i.test(words)) return;
+  const plain = tool === "Bash" && !subagent && input.command.trim() === "git push origin main"
+    && mayPush(project) && plainPush(load(project).repo, cwd);
+  say(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: plain ? "allow" : "ask",
+    permissionDecisionReason: plain ? "A plain push of main, allowed for this project's manager." : "Only `git push origin main`, alone, from the project's own repository, runs without asking." } }));
 };
 
 commands.new = ({ values, positionals: [name] }) => {
@@ -1415,7 +1463,7 @@ commands.manager = ({ positionals: [project, id = LEAD] }) => {
       : `You are one of several managers. You are responsible only for: ${manager.duty}\nThe lead manager has the rest. Where these instructions say the project, read your responsibility. Finishing (\`factory finish\`) reports your part to the lead and leaves the project open.`,
     roles: Object.entries(config.roles).filter(([k, r]) => !["manager", "reviewer"].includes(k) && allowed(r, project)).map(([k, r]) => `- \`${k}\` (${r.model}): ${r.use}`).join("\n") });
   const r = spawnSync("claude", ["--model", role.model, "--effort", role.effort, "--permission-mode", "auto",
-    "--settings", claudeSettings(project), "--append-system-prompt", system, ...start],
+    "--settings", claudeSettings(project, {}, { manager: true }), "--append-system-prompt", system, ...start],
   { stdio: "inherit", cwd: state.repo, env: { ...process.env, FACTORY_PROJECT: project } });
   process.exitCode = r.status ?? 1;
 };
