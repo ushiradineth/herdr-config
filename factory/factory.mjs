@@ -92,7 +92,8 @@ function withLock(project, fn, name = "lock") {
       let alive = true;
       if (pid) try { process.kill(pid, 0); } catch { alive = false; }
       if (!alive) { fs.rmSync(lock, { force: true }); continue; }
-      if (tries > 200) refuse(name !== "merge.lock" ? `${project || "Home"} is locked by process ${pid}.` : `Another merge is running in ${project}. Try again when it is done.`);
+      if (name === "merge.lock") refuse("An upload or merge is running. Try again when it is done.");
+      if (tries > 200) refuse(`${project || "Home"} is locked by process ${pid}.`);
       sleep(50);
     }
   }
@@ -1025,44 +1026,46 @@ commands.uploads = ({ values }) => {
   const project = currentProject(values.project);
   if (!["base", "pattern", "message", "none", "from"].some((k) => values[k] !== undefined)) return say(JSON.stringify(load(project).uploads ?? null, null, 2));
   uploadOwner();
-  let reopen = false;
   withLock(project, () => {
-    if (fs.existsSync(switchFile(project))) { reopen = finishSwitch(project); return; }
-    const s = load(project);
-    if (values.none) {
-      for (const [repo, record] of Object.entries(s.uploads?.repositories ?? {})) restorePush(repo, record);
-      delete s.uploads;
-      for (const task of s.tasks) if (task.status !== "done") { delete task.branch; delete task.base; delete task.follows; }
-      save(s);
-      return;
-    }
-    if (values.from !== undefined) {
-      if (!s.uploads) refuse("Set factory uploads first.");
-      if (["base", "pattern", "message"].some((k) => values[k] !== undefined)) refuse("Use --from separately from upload settings.");
-      const at = values.repo ? homeOf(s, values.repo) : s;
-      const { repo: from } = existingRepo(expand(values.from), true, { project, repo: at.repo });
-      if (git(from, "remote", "get-url", "origin") !== git(at.repo, "remote", "get-url", "origin")) refuse("The origin URLs differ; nothing was switched.");
-      reopen = switchClones(s, [{ at, from }], s.uploads);
-      return;
-    }
-    const { base, pattern, message } = values;
-    if (!base || !pattern || !message) refuse("Pass --base, --pattern and --message together.");
-    git(s.repo, "check-ref-format", "--branch", base);
-    let names; try { names = new RegExp(pattern); new RegExp(message); } catch { refuse("Upload patterns must be valid regular expressions."); }
-    if (names.test(base)) refuse("The branch pattern matches the base.");
-    const policy = { base, pattern, message }, selections = [s, ...(s.repos ?? [])].filter((at) => !at.from).map((at) => ({ at, from: at.repo }));
-    const baseRepos = [s, ...(s.repos ?? [])].filter((at) => at.from && (at.main !== base || (s.uploads && s.uploads.base !== base)));
-    fetchBases(baseRepos, base);
-    if (selections.length) reopen = switchClones(s, selections, policy, baseRepos);
-    else {
-      checkoutBases(baseRepos, base);
-      const repositories = s.uploads?.repositories ?? {};
-      for (const at of [s, ...(s.repos ?? [])]) repositories[at.repo] ??= blockPush(at.repo);
-      s.uploads = { ...policy, repositories }; save(s);
-    }
-  });
-  say(!load(project).uploads ? `Uploads off; push addresses restored. Repository: ${load(project).repo}.` : "Uploads on; ordinary git push is disabled. Use factory upload.");
-  if (reopen && !values["no-open"]) commands.open({ values, positionals: [project] });
+    let reopen = false;
+    withLock(project, () => {
+      if (fs.existsSync(switchFile(project))) { reopen = finishSwitch(project); return; }
+      const s = load(project);
+      if (values.none) {
+        for (const [repo, record] of Object.entries(s.uploads?.repositories ?? {})) restorePush(repo, record);
+        delete s.uploads;
+        for (const task of s.tasks) if (task.status !== "done") { delete task.branch; delete task.base; delete task.follows; }
+        save(s);
+        return;
+      }
+      if (values.from !== undefined) {
+        if (!s.uploads) refuse("Set factory uploads first.");
+        if (["base", "pattern", "message"].some((k) => values[k] !== undefined)) refuse("Use --from separately from upload settings.");
+        const at = values.repo ? homeOf(s, values.repo) : s;
+        const { repo: from } = existingRepo(expand(values.from), true, { project, repo: at.repo });
+        if (git(from, "remote", "get-url", "origin") !== git(at.repo, "remote", "get-url", "origin")) refuse("The origin URLs differ; nothing was switched.");
+        reopen = switchClones(s, [{ at, from }], s.uploads);
+        return;
+      }
+      const { base, pattern, message } = values;
+      if (!base || !pattern || !message) refuse("Pass --base, --pattern and --message together.");
+      git(s.repo, "check-ref-format", "--branch", base);
+      let names; try { names = new RegExp(pattern); new RegExp(message); } catch { refuse("Upload patterns must be valid regular expressions."); }
+      if (names.test(base)) refuse("The branch pattern matches the base.");
+      const policy = { base, pattern, message }, selections = [s, ...(s.repos ?? [])].filter((at) => !at.from).map((at) => ({ at, from: at.repo }));
+      const baseRepos = [s, ...(s.repos ?? [])].filter((at) => at.from && (at.main !== base || (s.uploads && s.uploads.base !== base)));
+      fetchBases(baseRepos, base);
+      if (selections.length) reopen = switchClones(s, selections, policy, baseRepos);
+      else {
+        checkoutBases(baseRepos, base);
+        const repositories = s.uploads?.repositories ?? {};
+        for (const at of [s, ...(s.repos ?? [])]) repositories[at.repo] ??= blockPush(at.repo);
+        s.uploads = { ...policy, repositories }; save(s);
+      }
+    });
+    say(!load(project).uploads ? `Uploads off; push addresses restored. Repository: ${load(project).repo}.` : "Uploads on; ordinary git push is disabled. Use factory upload.");
+    if (reopen && !values["no-open"]) commands.open({ values, positionals: [project] });
+  }, "merge.lock");
 };
 // The one branch a task may push.
 function checkBranch(policy, repo, branch) {
