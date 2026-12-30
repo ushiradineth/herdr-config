@@ -55,7 +55,8 @@ export function leave() {
 }
 
 /** Shows an agent in the center: a sub-agent takes the place of the agent that started it. */
-export function showAgent(address) {
+export function showAgent(address, { terminal = false } = {}) {
+  if (!terminal && address && address === shared('factory.status')?.jiyu?.terminal) return run('factory-status.home')
   const all = terminals()
   let top = address
   const seen = new Set()

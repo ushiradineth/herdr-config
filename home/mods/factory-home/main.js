@@ -112,6 +112,7 @@ export default class FactoryHome extends View {
     this.previewed = null; // the paths it last ran for; none yet, so the first run clears old copies // the pictures those were made for
     this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text]);
     if (checking()) return;
+    this.takeRequest(cx);
     cx.spawn(async (cx) => {
       try {
         const saved = JSON.parse(await readTextFile(DRAFTS) ?? "{}");
@@ -703,12 +704,61 @@ export default class FactoryHome extends View {
   show(id, cx) {
     const pane = this.pane();
     if (shared("factory.home.chat")?.tab === pane?.tab) setShared("factory.home.chat", null);
-    this.open = id ?? "jiyu";
-    if (pane && !pane.zoomed) run("pane.zoom", { pane: pane.pane });
-    this.replies.get(this.open)?.focus();
-    cx.notify();
-    this.toNewest(cx);
-    cx.timer.after(300, () => this.markRead());
+    this.navigate({ chat: id ?? "jiyu" }, cx);
+  }
+
+  takeRequest(cx) {
+    const request = shared("factory.home.chat"), pane = this.pane();
+    if (!request || pane && request.tab !== pane.tab) return;
+    setShared("factory.home.chat", null);
+    this.navigate({ chat: request.id ?? "jiyu", tab: request.tab }, cx);
+  }
+
+  navigate(target, cx) {
+    if (!target.terminal) {
+      this.open = target.chat;
+      this.toNewest(cx);
+      cx.notify();
+    }
+    if (this.navigation) {
+      this.navigation.target = target;
+      this.navigation.until = Date.now() + 1500;
+      this.navigation.ready = 0;
+      return;
+    }
+    const state = this.navigation = { target, until: Date.now() + 1500, lastZoom: -Infinity, ready: 0 };
+    const settle = (cx) => {
+      if (Date.now() >= state.until) { this.navigation = null; return; }
+      try {
+        const target = state.target, all = panes();
+        const pane = target.terminal ? all.find((p) => p.terminal === target.terminal) : this.pane();
+        let ready = false;
+        if (pane && (!target.tab || pane.tab === target.tab)) {
+          const zoomed = all.find((p) => p.tab === pane.tab && p.zoomed);
+          if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
+            if (target.terminal) showAgent(target.terminal, { terminal: true });
+            else run("pane.focus", { pane: pane.pane });
+          } else if (all.filter((p) => p.tab === pane.tab).length > 1 && (target.terminal ? Boolean(zoomed) : !pane.zoomed)) {
+            if (Date.now() - state.lastZoom > 500) {
+              run("pane.zoom", { pane: target.terminal ? zoomed.pane : pane.pane });
+              state.lastZoom = Date.now();
+            }
+          } else ready = true;
+        }
+        state.ready = ready ? state.ready + 1 : 0;
+        if (state.ready >= 2) {
+          this.navigation = null;
+          if (!target.terminal) {
+            this.replies.get(this.open)?.focus();
+            cx.timer.after(300, () => this.markRead());
+          }
+          cx.notify();
+          return;
+        }
+      } catch { state.ready = 0; }
+      cx.timer.after(80, settle);
+    };
+    cx.timer.after(80, settle);
   }
 
   // Buttons that act on one thing, as one control. Each is what `button` takes.
@@ -873,10 +923,10 @@ export default class FactoryHome extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.name))
         .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `Open Jiyu's terminal: ${problem}` : jiyu ? "Open Jiyu's terminal" : "Open its terminal")
           .when(Boolean(problem), (el) => el.child(this.dot(t, t.blocked)))
-          .child(this.button(t, "home-chat-terminal", jiyu ? "Open Jiyu's terminal" : "Open its terminal", () => {
+          .child(this.button(t, "home-chat-terminal", jiyu ? "Open Jiyu's terminal" : "Open its terminal", (cx) => {
             if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
-            if (jiyu && this.pane()?.zoomed) run("pane.zoom", { pane: this.pane().pane });
-            if (terminal) showAgent(terminal);
+            if (jiyu && terminal) this.navigate({ terminal }, cx);
+            else if (terminal) showAgent(terminal);
           }, { icon: "terminal" })))
         .when(!jiyu, (el) => el.child(this.closer(t))))
       .child(this.conversation(t, x).flex_1())
@@ -942,8 +992,7 @@ export default class FactoryHome extends View {
   render(cx) {
     const t = theme();
     if (!checking()) {
-      const request = shared("factory.home.chat");
-      if (request && request.tab === this.pane()?.tab) this.show("jiyu", cx);
+      this.takeRequest(cx);
       const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     }
