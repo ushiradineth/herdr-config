@@ -48,28 +48,32 @@ export default class FactoryStatus extends View {
       for (;;) {
         const command = await nextCommand().catch(() => null);
         if (command === null) return;
-        // Cmd-W closes a page or file on show, then a sub-agent; only the terminal in front closes the session.
-        if (command === "close") {
-          const shows = find(layout(), "main-stack")?.active;
-          if (shows === "viewer") closeDoc();
-          else if (shows !== "work") showTerminal();
-          else if (focused()?.shown) leave();
-          else run("tab.close");
-        }
-        if (command === "files" || command === "changes") this.togglePanel(command);
-        if (command === "terminal") this.openTerminal();
-        if (command === "home") this.openHome();
-        if (command.startsWith("home/issue/")) this.openHome(Number(command.slice(11)));
-        if (command.startsWith("home/chat/")) this.openHome(command.slice(10));
-        if (command === "factory") {
-          if (find(layout(), "main-stack")?.active === "factory") showTerminal();
-          else run("layout.select", { stack: "main-stack", child: "factory" });
-        }
-        if (command !== "toggle-sidebar") continue;
-        if (find(layout(), "sidebar")?.hidden) {
-          run("layout.show", { id: "sidebar" });
-        } else {
-          run("factory-sidebar.toggle");
+        try {
+          // Cmd-W closes a page or file on show, then a sub-agent; only the terminal in front closes the session.
+          if (command === "close") {
+            const shows = find(layout(), "main-stack")?.active;
+            if (shows === "viewer") closeDoc();
+            else if (shows !== "work") showTerminal();
+            else if (focused()?.shown) leave();
+            else run("tab.close");
+          }
+          if (command === "files" || command === "changes") this.togglePanel(command);
+          if (command === "terminal") this.openTerminal();
+          if (command === "home") this.openHome();
+          if (command.startsWith("home/issue/")) this.openHome(Number(command.slice(11)));
+          if (command.startsWith("home/chat/")) this.openHome(command.slice(10));
+          if (command === "factory") {
+            if (find(layout(), "main-stack")?.active === "factory") showTerminal();
+            else run("layout.select", { stack: "main-stack", child: "factory" });
+          }
+          if (command !== "toggle-sidebar") continue;
+          if (find(layout(), "sidebar")?.hidden) {
+            run("layout.show", { id: "sidebar" });
+          } else {
+            run("factory-sidebar.toggle");
+          }
+        } catch (e) {
+          notify({ title: "Couldn't run command", body: String(e?.message ?? e).trim().slice(0, 200), level: "warning" });
         }
       }
     });
@@ -98,13 +102,11 @@ export default class FactoryStatus extends View {
     if (space && !space.active) run("space.select", { id: space.id });
     run("tab.select", { id: pane.tab });
     showTerminal();
-    if (!panes().some((p) => p.tab === pane.tab && p.mod === "factory-home")) {
+    const dashboard = panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
+    if (!dashboard && shared("factory.home.chat")?.tab !== pane.tab) {
       run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
     }
-    const dashboard = panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
-    // Focus carries an existing zoom to this pane. Read again before toggling.
-    run("pane.focus", { pane: dashboard.pane });
-    if (!panes().find((p) => p.pane === dashboard.pane)?.zoomed) run("pane.zoom", { pane: dashboard.pane });
+    if (dashboard) run("pane.focus", { pane: dashboard.pane });
     setShared("factory.home.chat", { tab: pane.tab, id });
     return true;
   }
