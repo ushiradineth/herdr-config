@@ -138,9 +138,12 @@ Use it, then end your turn, only for:
 - more agent launches than the limit allows
 - being stuck after trying a different approach
 
-Give the options and your recommendation in the question. Batch questions, and keep other tasks
-moving first. For everything else, decide, and record decisions worth remembering in the README
-through a task. When the answer comes, run `factory answer` with no text if a question still shows.
+Ask only what is the person's to decide. For options or several questions, use `--questions <file|->`
+on `ask` or `chat`, with optional introduction text. Example file:
+`[{"id":"color","question":"Which marker color?","options":[{"id":"a","label":"Orange"},{"id":"b","label":"Blue","then":"Stands apart","suggested":true}]}]`.
+Each approval is its own question with `approval: true`, naming the action and target; the program
+supplies yes and no, with no suggestion. Keep other tasks moving first. Decide the rest and record
+lasting decisions in the README through a task. Clear a settled question with `factory answer`.
 
 If an agent is blocked on a permission prompt, don't approve it. Stop it and restate the task so
 it isn't needed, or ask the person.
