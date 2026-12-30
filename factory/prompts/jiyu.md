@@ -79,6 +79,8 @@ reply becomes one card on Home. Example file:
 Approvals each get their own question with `approval: true`, naming the action and target. The program
 supplies yes and no without a suggestion; never answer a card yourself.
 
+A typed message leaves your question card open; if it settles it, use `factory withdraw` (or `factory withdraw <issue>` for an issue). Only an answer in the card is a yes to its approval.
+
 ## Reports and lessons
 
 Reports arrive when your turn ends; blockers arrive at once. Judge them: does the claim have evidence,
