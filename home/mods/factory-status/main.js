@@ -22,6 +22,9 @@ function plain(text) {
   return text.replace(/\0(\d+)\0/g, (_all, n) => code[n]).replace(/\s+/g, " ").trim();
 }
 
+// A card that still waits for the person, as on Home.
+const openCard = (messages) => messages?.findLast((m) => m.questions && !m.answeredAt && !m.closedAt);
+
 function questionText(m) {
   if (!m.questions?.length) return plain(m.text).slice(0, 200);
   const more = m.questions.length > 1 ? ` and ${m.questions.length - 1} more` : "";
@@ -175,8 +178,9 @@ export default class FactoryStatus extends View {
         if (p.logo && p.manager?.space) logos[p.manager.space] = p.logo;
         for (const m of [{ ...p.manager, question: p.question }, ...(p.managers ?? [])]) {
           if (m.terminal) { models[m.terminal] = roles.manager?.model; waits.push(m.terminal); }
-          if (!m.question || m.question.with === "jiyu") continue; // Jiyu's to settle first
-          waits.push(null);
+          const asks = m.question && m.question.with !== "jiyu"; // else Jiyu's to settle first
+          if (asks || openCard(p.chat?.filter((x) => x.manager === (m.id ?? "manager")))) waits.push(null);
+          if (!asks) continue;
           questions.push({ key: m.id ? `${p.project}/${m.id}` : p.project, who: m.id ? `${p.project}'s ${m.title}` : p.project, ...m.question, target: `chat/${p.project}/${m.id ?? "manager"}` });
         }
         for (const m of [{ id: "manager", ...p.manager, question: p.question }, ...(p.managers ?? [])]) {
@@ -195,6 +199,7 @@ export default class FactoryStatus extends View {
         const last = x.thread.findLast((m) => m.by === "jiyu" && !m.event);
         if (last && !x.hold && (x.status === "review" || x.needs)) questions.push({ key: `issue/${x.id}`, title: x.status === "review" ? "Jiyu needs your call" : "Jiyu needs you", text: x.name, questions: last.questions, at: last.at, target: `issue/${x.id}` });
       }
+      for (const thread of [page?.chat, ...(page?.issues.filter((x) => x.status !== "archived").map((x) => x.thread) ?? [])]) if (openCard(thread)) waits.push(null);
       const jiyu = await readTextFile(`${home()}/.local/state/factory/jiyu.json`).then(JSON.parse, () => null);
       const next = { models, waits, logos, sectors, sector, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
       if (JSON.stringify(next) !== JSON.stringify(shared("factory.status"))) setShared("factory.status", next);
