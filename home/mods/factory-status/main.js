@@ -22,6 +22,12 @@ function plain(text) {
   return text.replace(/\0(\d+)\0/g, (_all, n) => code[n]).replace(/\s+/g, " ").trim();
 }
 
+function questionText(m) {
+  if (!m.questions?.length) return plain(m.text).slice(0, 200);
+  const more = m.questions.length > 1 ? ` and ${m.questions.length - 1} more` : "";
+  return plain(m.questions[0].question).slice(0, 200 - more.length) + more;
+}
+
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -175,7 +181,7 @@ export default class FactoryStatus extends View {
         }
         for (const m of [{ id: "manager", ...p.manager, question: p.question }, ...(p.managers ?? [])]) {
           const last = p.chat?.findLast((x) => x.manager === m.id), title = m.title ?? "Manager", of = `${p.project[0].toUpperCase()}${p.project.slice(1)}'s `;
-          if (last?.by === "manager" && last.at !== m.question?.at) questions.push({ key: `chat/${p.project}/${m.id}`, title: `${title.toLowerCase().includes(p.project.toLowerCase()) ? "" : of}${title} wrote to you`, text: last.text, at: last.at, target: `chat/${p.project}/${m.id}` });
+          if (last?.by === "manager" && last.at !== m.question?.at) questions.push({ key: `chat/${p.project}/${m.id}`, title: `${title.toLowerCase().includes(p.project.toLowerCase()) ? "" : of}${title} wrote to you`, text: last.text, questions: last.questions, at: last.at, target: `chat/${p.project}/${m.id}` });
         }
         for (const x of p.tasks) {
           if (x.terminal) models[x.terminal] = x.model ?? x.role;
@@ -187,7 +193,7 @@ export default class FactoryStatus extends View {
       const page = await readTextFile(`${home()}/.local/state/factory/home.json`).then(JSON.parse, () => null);
       for (const x of page?.issues.map((x) => ({ ...x, name: x.title ?? x.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture" })) ?? []) {
         const last = x.thread.findLast((m) => m.by === "jiyu" && !m.event);
-        if (last && !x.hold && (x.status === "review" || x.needs)) questions.push({ key: `issue/${x.id}`, title: x.status === "review" ? "Jiyu needs your call" : "Jiyu needs you", text: x.name, at: last.at, target: `issue/${x.id}` });
+        if (last && !x.hold && (x.status === "review" || x.needs)) questions.push({ key: `issue/${x.id}`, title: x.status === "review" ? "Jiyu needs your call" : "Jiyu needs you", text: x.name, questions: last.questions, at: last.at, target: `issue/${x.id}` });
       }
       const jiyu = await readTextFile(`${home()}/.local/state/factory/jiyu.json`).then(JSON.parse, () => null);
       const next = { models, waits, logos, sectors, sector, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
@@ -198,12 +204,12 @@ export default class FactoryStatus extends View {
       for (const answer of page?.chat ?? []) {
         if (answer.by !== "jiyu" || answer.at <= (asked["chat/jiyu"] ?? 0)) continue;
         setShared("factory.asked", { ...shared("factory.asked"), "chat/jiyu": answer.at });
-        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: plain(answer.text).slice(0, 200), action: { name: "factory-status.home" } });
+        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: questionText(answer), action: { name: "factory-status.home" } });
       }
       for (const q of questions) {
         if (asked[q.key] === q.at) continue;
         setShared("factory.asked", { ...shared("factory.asked"), [q.key]: q.at });
-        notify({ title: plain(q.title ?? `${q.who} has a question`), body: plain(q.text).slice(0, 200), level: "warning", action: { name: `factory-status.home/${q.target}` } });
+        notify({ title: plain(q.title ?? `${q.who} has a question`), body: questionText(q), level: "warning", action: { name: `factory-status.home/${q.target}` } });
       }
       cx.notify();
     });

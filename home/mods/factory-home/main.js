@@ -101,6 +101,7 @@ export default class FactoryHome extends View {
     this.finished = new Set();
     this.unsent = new Set(); // the text boxes with something in them
     this.drafts = {};
+    this.cards = new Map();
     this.edited = new Set();
     this.draftsReady = checking();
     this.draftError = "";
@@ -133,7 +134,7 @@ export default class FactoryHome extends View {
   }
 
   close() {
-    for (const input of [...this.replies.values(), this.newIssue]) input.release?.();
+    for (const input of [...this.replies.values(), this.newIssue, ...[...this.cards.values()].flatMap((c) => c.inputs)]) input.release?.();
     if (!checking()) return this.saveDrafts();
   }
 
@@ -175,6 +176,7 @@ export default class FactoryHome extends View {
         if (!this.shown()) this.open = "jiyu";
         this.markRead();
         this.prepareAnswers();
+        this.prepareCards();
         this.preview(cx);
         this.keepDrafts();
         this.loadError = "";
@@ -373,6 +375,140 @@ export default class FactoryHome extends View {
       const key = `${p.project}/${m.id}`;
       if (!this.replies.has(key)) this.replies.set(key, this.box("Message", key, (text) => ["chat", "--project", p.project, "--manager", m.id, "--", text]));
     }
+  }
+
+  prepareCards() {
+    const messages = [...(this.page.chat ?? []), ...this.page.issues.flatMap((x) => x.thread), ...this.projects.flatMap((p) => p.chat ?? [])];
+    for (const m of messages) {
+      if (!m.questions || !m.card) continue;
+      const key = `card/${m.card}`;
+      let c = this.cards.get(m.card);
+      if (!c) {
+        let saved;
+        try { saved = JSON.parse(this.drafts[key] ?? "null"); } catch { /* start empty */ }
+        c = { message: m, index: Math.min(Math.max(saved?.index ?? 0, 0), m.questions.length), answers: saved?.answers ?? {}, inputs: [] };
+        this.cards.set(m.card, c);
+        c.inputs = m.questions.map((q) => {
+          const input = TextareaState.new({ placeholder: q.options ? "Add something" : "Your answer" });
+          input.set_auto_grow(1, 12);
+          input.set_value(c.answers[q.id]?.text ?? "");
+          input.on("change", (_e, cx) => {
+            if (this.cardClosed(c)) return;
+            c.answers[q.id] = { ...c.answers[q.id], text: input.value() };
+            this.keepCard(c, cx);
+          });
+          input.on("submit", ({ shift }, cx) => {
+            if (shift) return;
+            const at = input.selected_range().start;
+            if (input.value()[at - 1] === "\n") { input.set_selected_range({ start: at - 1, end: at }); input.replace(""); }
+            c.answers[q.id] = { ...c.answers[q.id], text: input.value() };
+            this.advanceCard(c, cx);
+          });
+          return input;
+        });
+      }
+      c.message = m;
+      if (this.cardClosed(c) && this.drafts[key] !== undefined) {
+        delete this.drafts[key]; this.edited.add(key); this.saveDrafts();
+      }
+    }
+  }
+
+  cardClosed(c) { return Boolean(c.message.closedAt || c.message.answeredAt); }
+
+  keepCard(c, cx) {
+    const key = `card/${c.message.card}`;
+    this.edited.add(key);
+    this.drafts[key] = JSON.stringify({ index: c.index, answers: c.answers });
+    cx.spawn(async (cx) => { await this.saveDrafts(); cx.notify(); });
+    cx.notify();
+  }
+
+  pickCard(c, q, id, cx) {
+    if (this.cardClosed(c) || c.sending) return;
+    const a = c.answers[q.id] ?? {}, picks = a.picks ?? [];
+    c.answers[q.id] = { ...a, picks: picks.includes(id) ? picks.filter((p) => p !== id) : q.multiple ? [...picks, id] : [id] };
+    this.keepCard(c, cx);
+  }
+
+  moveCard(c, index, cx) {
+    if (this.cardClosed(c) || c.sending) return;
+    c.index = index;
+    this.keepCard(c, cx);
+    c.inputs[index]?.focus();
+  }
+
+  advanceCard(c, cx) {
+    if (this.cardClosed(c) || c.sending) return;
+    if (c.message.questions.length === 1) this.sendCard(c, cx);
+    else this.moveCard(c, Math.min(c.index + 1, c.message.questions.length), cx);
+  }
+
+  sendCard(c, cx) {
+    if (this.busy || c.sending || c.sent || this.cardClosed(c)) return;
+    c.sending = true; this.error = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        // JSON is one line beginning with {, so it cannot be the heredoc's end mark.
+        const script = `exec "$1" home answer "$2" --answers - <<'FACTORY_HOME_ANSWERS'\n${JSON.stringify(c.answers)}\nFACTORY_HOME_ANSWERS`;
+        const r = await exec("/bin/sh", ["-c", script, "sh", `${home()}/.local/bin/factory`, c.message.card], { timeout: 120000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        // Until the reload returns, keep Send locked and the draft intact.
+        c.sent = true;
+      } catch (e) { this.error = String(e?.message ?? e); }
+      c.sending = false;
+      this.reload(cx); cx.notify();
+    });
+  }
+
+  cardAnswer(q, a = {}) {
+    if (a.skipped) return q.approval ? "No" : "Skipped";
+    const picks = (a.picks?.length ? a.picks : q.approval ? ["no"] : []).map((id) => q.options?.find((o) => o.id === id)?.label).filter(Boolean);
+    return [...picks, a.text?.trim()].filter(Boolean).join("; ") || (q.approval ? "No" : "Skipped");
+  }
+
+  // Replies have no card id; match one command transcript after its answer time.
+  cardReplyPattern(m) {
+    const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rows = m.questions.map((q) => {
+      const a = m.answers[q.id], picked = (a.picks ?? []).map((id) => `${id}: ${q.options.find((o) => o.id === id).label}`).join(", ");
+      const line = `${q.id}: ${JSON.stringify(q.question)}\n  ${[a.skipped ? "Skipped" : "", picked, a.text].filter(Boolean).join("; ")}`;
+      // Saved No answers do not distinguish an explicit No from the default No.
+      return literal(line) + (q.approval && a.picks?.[0] === "no" ? "(?: \\(no approval given\\))?" : "");
+    });
+    return new RegExp(`^${rows.join("\n")}$`);
+  }
+
+  questionCard(t, m) {
+    const c = this.cards.get(m.card), qs = m.questions, closed = this.cardClosed(c), folded = closed || c.sent, review = c.index === qs.length;
+    const answers = m.answers ?? (m.closedAt ? {} : c.answers), id = `home-card-${m.card}`;
+    const short = (q, i, editable) => div().id(`${id}-summary-${i}`).w_full().min_w(0).whitespace_normal().text_size(folded ? 11.5 : 12.8).text_color(folded ? t.dim : t.foreground)
+      .when(editable, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.moveCard(c, i, cx)))
+      .child(m.closedAt && !m.answers ? q.question : `${q.question} — ${this.cardAnswer(q, answers[q.id])}`);
+    const body = v_flex().w_full().min_w(0).gap(8);
+    if (folded) return body.children(qs.map((q, i) => short(q, i, false)))
+      .when(Boolean(m.closedAt && !m.answeredAt), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Answered in the chat")));
+    if (review) return body.children(qs.map((q, i) => short(q, i, true)))
+      .child(h_flex().w_full().justify_end().child(this.button(t, `${id}-send`, "Send", (cx) => this.sendCard(c, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap()));
+    const q = qs[c.index], a = c.answers[q.id] ?? {}, has = Boolean(a.picks?.length || a.text?.trim());
+    return body
+      .when(c.index === 0 && Boolean(m.introduction), (el) => el.child(TextView.markdown(`${id}-intro`, lines(m.introduction)).raw_html(false).selectable(true)))
+      .child(div().w_full().whitespace_normal().child(q.question))
+      .children((q.options ?? []).map((o) => {
+        const picked = a.picks?.includes(o.id);
+        return v_flex().id(`${id}-${q.id}-${o.id}`).w_full().min_w(0).px(9).py(7).gap(3).rounded(7).border_1().border_color(t.border).bg(picked ? t.selected : t.background)
+          .when(!c.sending, (el) => el.cursor_pointer().hover((s) => s.bg(picked ? t.selected : t.hover)).on_click((_e, cx) => this.pickCard(c, q, o.id, cx)))
+          .child(h_flex().w_full().min_w(0).gap(7).child(div().flex_1().min_w(0).whitespace_normal().child(o.label))
+            .when(Boolean(picked), (el) => el.child(div().flex_none().child("✓"))))
+          .when(Boolean(o.then), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim).child(o.then)))
+          .when(Boolean(o.suggested), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Suggested")));
+      }))
+      .child(Textarea.new(c.inputs[c.index]).w_full().min_w(0).min_h(32).px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(qs.length > 1 ? `${c.index + 1} of ${qs.length}` : ""))
+        .when(c.index > 0, (el) => el.child(this.button(t, `${id}-back`, "Back", (cx) => this.moveCard(c, c.index - 1, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap()))
+        .child(this.button(t, `${id}-next`, qs.length === 1 ? "Send" : has ? "Next" : "Skip", (cx) => this.advanceCard(c, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap()));
   }
 
   // The chat with a manager, in the shape of an issue. Its last word from the manager is new until the person opens it.
@@ -579,50 +715,50 @@ export default class FactoryHome extends View {
   }
 
   navigate(target, cx) {
-    this.navigation = target;
-    if (this.navigating) return;
-    this.navigating = true;
-    let tries = 0;
+    if (!target.terminal) {
+      this.open = target.chat;
+      this.toNewest(cx);
+      cx.notify();
+    }
+    if (this.navigation) {
+      this.navigation.target = target;
+      this.navigation.until = Date.now() + 1500;
+      this.navigation.ready = 0;
+      return;
+    }
+    const state = this.navigation = { target, until: Date.now() + 1500, lastZoom: -Infinity, ready: 0 };
     const settle = (cx) => {
+      if (Date.now() >= state.until) { this.navigation = null; return; }
       try {
-        if (++tries > 6) throw new Error("Home's panes have not settled. Try again.");
-        const pending = this.zoomPending;
-        if (pending) {
-          if (panes().some((p) => p.tab === pending.tab && p.zoomed) !== pending.zoomed) return cx.timer.after(50, settle);
-          this.zoomPending = null;
+        const target = state.target, all = panes();
+        const pane = target.terminal ? all.find((p) => p.terminal === target.terminal) : this.pane();
+        let ready = false;
+        if (pane && (!target.tab || pane.tab === target.tab)) {
+          const zoomed = all.find((p) => p.tab === pane.tab && p.zoomed);
+          if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
+            if (target.terminal) showAgent(target.terminal, { terminal: true });
+            else run("pane.focus", { pane: pane.pane });
+          } else if (all.filter((p) => p.tab === pane.tab).length > 1 && (target.terminal ? Boolean(zoomed) : !pane.zoomed)) {
+            if (Date.now() - state.lastZoom > 500) {
+              run("pane.zoom", { pane: target.terminal ? zoomed.pane : pane.pane });
+              state.lastZoom = Date.now();
+            }
+          } else ready = true;
         }
-        const target = this.navigation;
-        const pane = target.terminal ? panes().find((p) => p.terminal === target.terminal) : this.pane();
-        if (!pane || target.tab && pane.tab !== target.tab) return cx.timer.after(50, settle);
-        if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
-          if (target.terminal) showAgent(target.terminal, { terminal: true });
-          else run("pane.focus", { pane: pane.pane });
-          return cx.timer.after(50, settle);
+        state.ready = ready ? state.ready + 1 : 0;
+        if (state.ready >= 2) {
+          this.navigation = null;
+          if (!target.terminal) {
+            this.replies.get(this.open)?.focus();
+            cx.timer.after(300, () => this.markRead());
+          }
+          cx.notify();
+          return;
         }
-        const zoomed = panes().find((p) => p.tab === pane.tab && p.zoomed);
-        const wantZoom = !target.terminal;
-        if (wantZoom ? !pane.zoomed : Boolean(zoomed)) {
-          run("pane.zoom", { pane: wantZoom ? pane.pane : zoomed.pane });
-          this.zoomPending = { tab: pane.tab, zoomed: wantZoom };
-          return cx.timer.after(50, settle);
-        }
-        if (wantZoom) {
-          this.open = target.chat;
-          this.replies.get(this.open)?.focus();
-          this.toNewest(cx);
-          cx.timer.after(300, () => this.markRead());
-        }
-        this.navigation = null;
-        this.navigating = false;
-        cx.notify();
-      } catch (e) {
-        this.navigation = null;
-        this.navigating = false;
-        this.error = String(e?.message ?? e);
-        cx.notify();
-      }
+      } catch { state.ready = 0; }
+      cx.timer.after(80, settle);
     };
-    cx.timer.after(50, settle);
+    cx.timer.after(80, settle);
   }
 
   // Buttons that act on one thing, as one control. Each is what `button` takes.
@@ -668,7 +804,16 @@ export default class FactoryHome extends View {
   // Like a chat: Jiyu on the left, the person on the right, what happened in between. Messages in a row from one side
   // sit together, with Jiyu's picture at the last. The time shows where the talk picks up again.
   conversation(t, x) {
-    const me = home().split("/").filter(Boolean).pop() ?? "You", all = x.manager || x.id === "jiyu" ? x.thread : [x, ...x.thread], face = () => (x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
+    const me = home().split("/").filter(Boolean).pop() ?? "You", messages = x.manager || x.id === "jiyu" ? x.thread : [x, ...x.thread];
+    const transcripts = messages.filter((m) => m.questions && m.answers).map((m) => ({ pattern: this.cardReplyPattern(m), at: m.answeredAt }));
+    const all = messages.filter((m) => {
+      if (m.by !== "person") return true;
+      const i = transcripts.findIndex((a) => m.at >= a.at && a.pattern.test(m.text));
+      if (i < 0) return true;
+      transcripts.splice(i, 1);
+      return false;
+    });
+    const face = () => (x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
     const middle = () => h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
     const rows = [];
     all.forEach((m, i) => {
@@ -682,10 +827,11 @@ export default class FactoryHome extends View {
       if (late) rows.push(middle().text_size(11).text_color(t.dim).child(sentAt(m.at)));
       const mine = m.by === "person", first = late || side(all[i - 1]) !== m.by, last = side(all[i + 1]) !== m.by || pause(m, all[i + 1]);
       const inline = Boolean(m.text.match(PASTED)), said = m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = m.text.split("\n").filter(isPicture);
-      const bubble = v_flex().max_w(680).min_w(0).gap(8).px(13).py(7).rounded(17).bg(mine ? t.selected : t.background).border_1().border_color(mine ? t.selected : t.border).text_size(12.8).text_color(t.foreground)
+      const bubble = v_flex().when(Boolean(m.questions), (el) => el.w_full()).max_w(680).min_w(0).gap(8).px(13).py(7).rounded(17).bg(mine ? t.selected : t.background).border_1().border_color(mine ? t.selected : t.border).text_size(12.8).text_color(t.foreground)
         .when(!first, (el) => (mine ? el.rounded_tr(5) : el.rounded_tl(5))).when(!last, (el) => (mine ? el.rounded_br(5) : el.rounded_bl(5)))
-        .when(Boolean(said), (el) => el.child(inline ? this.withPictures(t, `${x.id}-${i}`, said) : TextView.markdown(`home-issue-${x.id}-${i}`, lines(said)).raw_html(false).selectable(true)))
-        .children(pictures.map((file, n) => this.picture(t, file, 640, 420, `home-picture-${x.id}-${i}-${n}`)));
+        .when(Boolean(m.questions), (el) => el.child(this.questionCard(t, m)))
+        .when(!m.questions && Boolean(said), (el) => el.child(inline ? this.withPictures(t, `${x.id}-${i}`, said) : TextView.markdown(`home-issue-${x.id}-${i}`, lines(said)).raw_html(false).selectable(true)))
+        .children((m.questions ? [] : pictures).map((file, n) => this.picture(t, file, 640, 420, `home-picture-${x.id}-${i}-${n}`)));
       rows.push(mine ? h_flex().w_full().mt(first ? 6 : 0).pl(64).justify_end().child(bubble)
         : h_flex().w_full().mt(first ? 6 : 0).pr(40).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(h_flex().flex_1().min_w(0).child(bubble)));
     });

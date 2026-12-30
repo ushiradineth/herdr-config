@@ -10,6 +10,9 @@ import { parseArgs } from "node:util";
 
 const HERE = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const expand = (p) => path.resolve(p.replace(/^~(?=\/|$)/, homedir()));
+function canonicalPath(dir) {
+  return fs.existsSync(dir) ? fs.realpathSync(dir) : path.join(canonicalPath(path.dirname(dir)), path.basename(dir));
+}
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 function mergeConfig(base, local) {
   const merged = { ...base };
@@ -35,7 +38,7 @@ function readConfig(file, optional = false) {
 const configFile = process.env.FACTORY_CONFIG ?? path.join(HERE, "config.json");
 const config = mergeConfig(readConfig(configFile), readConfig(path.join(path.dirname(configFile), "config.local.json"), true));
 const PROJECTS = expand(config.projectsDir);
-const WORKSPACES = expand(config.workspacesDir);
+const WORKSPACES = canonicalPath(expand(config.workspacesDir));
 const STATE = expand(config.stateDir);
 const APP = expand(config.appDir ?? "~/.config/herdr-app");
 const REPORT = ".factory-report.md";
@@ -49,6 +52,7 @@ const quote = (word) => (/^[\w.,:/@-]+$/.test(word) ? word : `'${word.replaceAll
 
 let uploadCommand = false;
 function exec(cmd, args, options = {}) {
+  if (cmd === "git") args = ["--no-optional-locks", ...args];
   if (cmd === "git" && (uploadCommand || projects().some((p) => {
     const s = load(p), cwd = args[args.indexOf("-C") + 1];
     return s.uploads && [s.repo, ...(s.repos ?? []).map((r) => r.repo), path.join(WORKSPACES, p)].some((r) => cwd === r || cwd?.startsWith(r + path.sep));
@@ -234,22 +238,24 @@ function withLock(project, fn, name = "lock") {
       let alive = true;
       if (pid) try { process.kill(pid, 0); } catch { alive = false; }
       if (!alive) { fs.rmSync(lock, { force: true }); continue; }
-      if (tries > 200) refuse(name !== "merge.lock" ? `${project || "Home"} is locked by process ${pid}.` : `Another merge is running in ${project}. Try again when it is done.`);
+      if (name === "merge.lock") refuse("An upload or merge is running. Try again when it is done.");
+      if (tries > 200) refuse(`${project || "Home"} is locked by process ${pid}.`);
       sleep(50);
     }
   }
   try { return fn(); } finally { fs.rmSync(lock, { force: true }); }
 }
-const mutate = (project, fn) => withLock(project, () => {
+const mutate = (project, fn) => withLock(project, () => updateState(project, fn));
+function updateState(project, fn) {
   const state = load(project);
   // A metadata edit or a resumed agent does not restart the task's state clock.
-  const statuses = new Map(state.tasks.map((t) => [t.id, t.status]));
+  const before = new Map(state.tasks.map((t) => [t.id, { status: t.status, since: t.since }]));
   const result = fn(state);
-  for (const task of state.tasks) if (statuses.get(task.id) !== task.status) task.since = Date.now();
+  for (const task of state.tasks) task.since = before.get(task.id)?.status === task.status ? before.get(task.id).since : Date.now();
   state.updated = Date.now();
   save(state);
   return result;
-});
+}
 const projects = () => fs.existsSync(STATE)
   ? fs.readdirSync(STATE).filter((p) => fs.existsSync(stateFile(p))) : [];
 
@@ -257,7 +263,7 @@ function currentProject(explicit) {
   if (explicit) return explicit;
   if (process.env.FACTORY_PROJECT) return process.env.FACTORY_PROJECT;
   const cwd = fs.realpathSync(process.cwd());
-  const inside = (dir) => cwd === dir || cwd.startsWith(dir + path.sep);
+  const inside = (dir) => { const real = canonicalPath(dir); return cwd === real || cwd.startsWith(real + path.sep); };
   return projects().find((p) => inside(load(p).repo) || inside(path.join(WORKSPACES, p)))
     ?? refuse("Not in a factory project. Pass --project <name>.");
 }
@@ -397,15 +403,48 @@ ${listening().map((port) => `(deny network-outbound (remote ip "localhost:${port
     profile, ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...command];
 }
 
-function claudeSettings(project, extra = {}) {
+// "pushes": ["name"] lets that project's managers run a plain `git push origin main` without the prompt.
+// An ask rule beats any allow, so for them a hook takes the place of the rule.
+const mayPush = (project) => Array.isArray(config.pushes) && config.pushes.includes(project);
+function pushHook(project) {
+  const ask = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "The push check failed." } });
+  const command = `answer=$(${quote(path.join(HERE, "factory.mjs"))} push-gate ${quote(project)}) || answer=${quote(ask)}; [ -z "$answer" ] || printf '%s\\n' "$answer"`;
+  // Monitor runs shell commands too. A hook that hangs blocks; disableAllHooks in a repository's settings would drop it.
+  return { disableAllHooks: false, hooks: { PreToolUse: [{ matcher: "Bash|Monitor", hooks: [{ type: "command", command, timeout: 30, onFailure: "block" }] }] } };
+}
+// Whether `git push origin main` run in cwd only sends the project's own main to its one origin.
+function plainPush(repo, cwd) {
+  const run = (dir, ...args) => exec("git", ["-C", dir, ...args], { timeout: 5000 });
+  const top = run(cwd, "rev-parse", "--show-toplevel");
+  if (top.code !== 0 || top.out !== fs.realpathSync(repo)) return false;
+  // git config exits 1 for a key that isn't set; anything else but 0 is a config it can't read.
+  const setting = (...args) => {
+    const r = run(repo, "config", ...args);
+    return r.code <= 1 ? r.out : refuse(`git config: ${r.err}`);
+  };
+  const on = (key) => setting("--type=bool", "--get", key) === "true";
+  // Without a branch main, the same words push a tag of that name.
+  if (run(repo, "show-ref", "--verify", "--quiet", "refs/heads/main").code !== 0) return false;
+  const url = setting("--get-all", "remote.origin.url"), [fetches, pushes] = [[], ["--push"]].map((f) => run(repo, "remote", "get-url", ...f, "--all", "origin").out);
+  // pushurl and pushInsteadOf send it elsewhere, a second url sends it twice.
+  if (!url || !pushes || fetches !== pushes || pushes.includes("\n")) return false;
+  if (setting("--get-regexp", "^(remote\\.origin\\.(pushurl|push|receivepack|vcs)|push\\.pushoption)$")) return false;
+  if (on("remote.origin.mirror") || on("push.followTags") || on("submodule.recurse")) return false;
+  if (["on-demand", "only"].includes(setting("--get", "push.recurseSubmodules"))) return false;
+  // With push.default=upstream, main goes to whatever branch it tracks.
+  const tracked = setting("--get-all", "branch.main.merge");
+  return !(["upstream", "tracking"].includes(setting("--get", "push.default")) && tracked && tracked !== "refs/heads/main");
+}
+function claudeSettings(project, extra = {}, { manager = false } = {}) {
+  const pushes = manager && mayPush(project);
   // Claude Code hands its status line the plan's limits; the shell keeps a failure here out of the session.
   const record = `${quote(path.join(HERE, "factory.mjs"))} limits record 2>/dev/null || true`;
   return JSON.stringify({ permissions: {
     allow: ["Bash(factory *)", "Bash(hc read *)", "Bash(hc send *)", "Bash(hc get *)", "Bash(hc ls *)"],
-    ask: ["Bash(git push *)", "Bash(gh *)", "Bash(npm publish *)", "Bash(pnpm publish *)", "Bash(vercel *)", "Bash(wrangler *)"],
+    ask: [...(pushes ? [] : ["Bash(git push *)"]), "Bash(gh *)", "Bash(npm publish *)", "Bash(pnpm publish *)", "Bash(vercel *)", "Bash(wrangler *)"],
     additionalDirectories: [path.join(WORKSPACES, project), stateDir(project), IMAGES],
     ...extra,
-  }, statusLine: { type: "command", command: record } });
+  }, statusLine: { type: "command", command: record }, ...(pushes && pushHook(project)) });
 }
 // What runs a task: its role, with the model and effort set on the task itself if any.
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
@@ -802,6 +841,21 @@ commands.limits = ({ positionals: [what] }) => {
   say(limitsText());
 };
 
+// The PreToolUse hook of a manager listed in "pushes". It stays silent for anything that isn't a push;
+// failing, the shell around it asks.
+commands["push-gate"] = ({ positionals: [project] }) => {
+  const { tool_name: tool, tool_input: input, cwd, agent_id: subagent } = JSON.parse(fs.readFileSync(0, "utf8"));
+  // Monitor can watch a socket instead of running a command.
+  if (tool === "Monitor" && input.command === undefined) return;
+  // Quotes and backslashes don't hide a word from the shell, so they don't from this.
+  const words = input.command.replace(/\\\r?\n/g, "").replace(/['"\\]/g, "");
+  if (!/\bgit\b/i.test(words) || !/\bpush\b/i.test(words)) return;
+  const plain = tool === "Bash" && !subagent && input.command.trim() === "git push origin main"
+    && mayPush(project) && plainPush(load(project).repo, cwd);
+  say(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: plain ? "allow" : "ask",
+    permissionDecisionReason: plain ? "A plain push of main, allowed for this project's manager." : "Only `git push origin main`, alone, from the project's own repository, runs without asking." } }));
+};
+
 commands.new = ({ values, positionals: [name] }) => {
   if (!NAME.test(name ?? "")) refuse("Name: 1-16 of a-z 0-9 -, starting with a letter.");
   const brief = values.brief ?? refuse("Pass --brief \"what to build\"."), title = cleanTitle(values.title ?? "Manager");
@@ -850,12 +904,15 @@ commands.adopt = ({ values, positionals: [name] }) => {
 };
 
 const NAME = /^[a-z][a-z0-9-]{0,15}$/;
-function existingRepo(dir) {
-  if (!fs.existsSync(path.join(dir, ".git", "objects"))) refuse(`${dir} isn't a git repository.`);
-  const repo = fs.realpathSync(dir), taken = projects().find((p) => { const s = load(p); return [s, ...(s.repos ?? [])].some((r) => r.repo === repo); });
+function existingRepo(dir, uploads = false, except = null) {
+  if (!fs.existsSync(path.join(dir, ".git"))) refuse(`${dir} isn't a git repository.`);
+  const repo = fs.realpathSync(dir);
+  if (!uploads && !fs.existsSync(path.join(repo, ".git/objects"))) refuse(`${dir} isn't a git repository.`);
+  if (git(repo, "rev-parse", "--show-toplevel") !== repo) refuse(`${dir} isn't a repository root.`);
+  const taken = projects().find((p) => { const s = load(p); return [s, ...(s.repos ?? [])].some((r) => [r.repo, r.from].filter(Boolean).some((dir) => canonicalPath(dir) === repo) && !(p === except?.project && r.repo === except.repo)); });
   if (taken) refuse(`${repo} already belongs to ${taken}.`);
-  const main = git(repo, "branch", "--show-current") || refuse(`${repo} isn't on a branch.`);
-  if (exec("git", ["-C", repo, "rev-parse", "-q", "--verify", "HEAD"]).code !== 0) refuse(`${repo} has no commits.`);
+  const main = uploads ? null : git(repo, "branch", "--show-current") || refuse(`${repo} isn't on a branch.`);
+  if (!uploads && exec("git", ["-C", repo, "rev-parse", "-q", "--verify", "HEAD"]).code !== 0) refuse(`${repo} has no commits.`);
   return { repo, main };
 }
 function exclude(repo) {
@@ -863,7 +920,8 @@ function exclude(repo) {
   fs.appendFileSync(path.join(repo, ".git", "info", "exclude"), `\n${REPORT}\n`);
 }
 function expectFree(name) {
-  if (fs.existsSync(stateFile(name)) || fs.existsSync(path.join(WORKSPACES, name))) refuse(`"${name}" is taken.`);
+  const trees = path.join(WORKSPACES, name);
+  if (fs.existsSync(stateFile(name)) || (fs.existsSync(trees) && fs.readdirSync(trees).some((id) => !id.startsWith("_repo")))) refuse(`"${name}" is taken.`);
 }
 function register(name, repo, main, brief, title, extra = {}) {
   exclude(repo);
@@ -1000,20 +1058,41 @@ commands.logo = ({ values, positionals: [file] }) => {
 const ATTRIBUTION = /\b(Claude|Codex|GPT|Anthropic|OpenAI|Copilot|AI|Co-authored-by|Generated with|factory)\b/i;
 const PUSH_OFF = "/factory-upload-required/use-factory-upload-instead-of-git-push";
 const uploadOwner = () => { if (isWorking() && !isJiyu()) refuse("Only the person and Jiyu may change uploads or upload work."); };
-function uploadClone(repo, project) {
-  const root = fs.realpathSync(repo), common = fs.realpathSync(path.resolve(repo, git(repo, "rev-parse", "--git-common-dir")));
-  const trees = git(repo, "worktree", "list", "--porcelain").split("\n").filter((s) => s.startsWith("worktree ")).map((s) => s.slice(9));
-  if (path.dirname(root) !== fs.realpathSync(PROJECTS) || common !== path.join(root, ".git") || trees.some((t) => t !== root && !t.startsWith(path.join(fs.realpathSync(WORKSPACES), project) + path.sep)))
-    refuse(`${repo}: uploads need a direct clone in ${PROJECTS}; common git directory must be its own .git, and linked worktrees must be inside ${path.join(WORKSPACES, project)}.`);
+function uploadClone(from, repo, base) {
+  if (fs.existsSync(repo)) refuse(`${repo} exists. If it is left from an interrupted clone, move it aside and retry.`);
+  const url = git(from, "remote", "get-url", "origin");
+  const resolved = (key) => { const r = exec("git", ["-C", from, "config", "--get", key]); return r.code === 0 ? r.out : null; };
+  const identity = { "user.name": resolved("user.name"), "user.email": resolved("user.email"), "core.sshCommand": resolved("core.sshCommand") };
+  if (!identity["user.name"] || !identity["user.email"]) refuse(`${from} needs Git user.name and user.email.`);
+  try {
+    git(from, "-c", "core.hooksPath=/dev/null", "clone", "--local", "--no-hardlinks", "--no-checkout", "--no-tags", "--", from, repo);
+    for (const [key, value] of Object.entries(identity)) if (value !== null) git(repo, "config", key, value);
+    git(repo, "remote", "set-url", "origin", url);
+    for (const ref of git(repo, "for-each-ref", "--format=%(refname)").split("\n").filter(Boolean)) git(repo, "update-ref", "--no-deref", "-d", ref);
+    git(repo, "fetch", "--no-tags", "origin", `+refs/heads/${base}:refs/remotes/origin/${base}`);
+    git(repo, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "-B", base, `refs/remotes/origin/${base}`);
+    git(repo, "branch", "--set-upstream-to", `origin/${base}`, base);
+    exclude(repo);
+    return blockPush(repo);
+  } catch (e) {
+    fs.rmSync(repo, { recursive: true, force: true });
+    throw e;
+  }
 }
-function blockPush(repo) {
+function pushRecord(repo) {
   const remotes = {};
   git(repo, "remote", "get-url", "origin");
   for (const remote of git(repo, "remote").split("\n").filter(Boolean)) {
     remotes[remote] = exec("git", ["-C", repo, "config", "--get-all", `remote.${remote}.pushurl`]).out.split("\n").filter(Boolean);
-    git(repo, "config", "--replace-all", `remote.${remote}.pushurl`, PUSH_OFF);
   }
   return { remotes, branches: {} };
+}
+function blockPush(repo, record = pushRecord(repo)) {
+  for (const remote of Object.keys(record.remotes)) {
+    const urls = exec("git", ["-C", repo, "config", "--get-all", `remote.${remote}.pushurl`]).out;
+    if (urls !== PUSH_OFF) git(repo, "config", "--replace-all", `remote.${remote}.pushurl`, PUSH_OFF);
+  }
+  return record;
 }
 function restorePush(repo, record) {
   for (const [remote, urls] of Object.entries(record.remotes)) {
@@ -1023,29 +1102,164 @@ function restorePush(repo, record) {
     for (const url of urls) git(repo, "config", "--add", `remote.${remote}.pushurl`, url);
   }
 }
+// A prepared switch is replayable after the state write, including a replacement at the same path.
+const switchFile = (project) => path.join(stateDir(project), "clone-switch.json");
+function finishSwitch(project) {
+  const file = switchFile(project), change = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (change.terminals.includes(process.env.HC_TERMINAL_ID)) refuse("Finish this switch from another terminal.");
+  updateState(project, (state) => Object.assign(state, change.state));
+  for (const plan of change.plans) {
+    if (fs.existsSync(plan.build)) {
+      if (plan.backup && !fs.existsSync(plan.backup)) fs.renameSync(plan.repo, plan.backup);
+      fs.renameSync(plan.build, plan.repo);
+    }
+    for (const tree of plan.trees) linkTree(plan.repo, tree);
+    for (const dir of plan.merging) fs.rmSync(dir, { recursive: true, force: true });
+    if (plan.record) restorePush(plan.backup ?? plan.old, plan.record);
+    say(`${plan.backup ?? plan.old} isn't used any more. Factory uses ${plan.repo}.`);
+  }
+  for (const [repo, record] of Object.entries(change.state.uploads.repositories)) blockPush(repo, record);
+  fs.unlinkSync(file);
+  return change.plans.some((p) => !p.id);
+}
+function keepCommits(state, at, repo, trees) {
+  copyObjects(at.repo, repo);
+  const refs = git(at.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/factory/").split("\n").filter(Boolean).map((l) => l.split(" "));
+  const commits = state.tasks.filter((t) => (t.repo ?? null) === (at.id ?? null)).flatMap((t) => [t.reviewed, t.base]).filter(Boolean);
+  commits.push(...trees.map((tree) => git(path.dirname(tree.link), "rev-parse", "HEAD")));
+  commits.push(...Object.values(state.uploads?.repositories?.[at.repo]?.branches ?? {}));
+  const objects = [...new Set([...refs.map(([, sha]) => sha), ...commits])]
+    .filter((sha) => exec("git", ["-C", at.repo, "cat-file", "-e", `${sha}^{commit}`]).code === 0);
+  if (objects.length) git(repo, "fetch", "--no-tags", "--", at.repo, ...objects);
+  for (const [ref, sha] of refs) git(repo, "update-ref", ref, sha);
+}
+function fetchBases(repos, base) {
+  for (const { repo } of repos) {
+    if (git(repo, "status", "--porcelain")) refuse(`${repo} has uncommitted changes.`);
+    const occupied = git(repo, "worktree", "list", "--porcelain").split("\n\n").find((entry) => {
+      const lines = entry.split("\n");
+      return lines.includes(`branch refs/heads/${base}`) && canonicalPath(lines[0].slice(9)) !== fs.realpathSync(repo);
+    });
+    if (occupied) refuse(`${base} is checked out in ${occupied.split("\n")[0].slice(9)}.`);
+  }
+  for (const { repo } of repos) git(repo, "fetch", "--no-tags", "origin", `+refs/heads/${base}:refs/remotes/origin/${base}`);
+}
+function checkoutBases(repos, base) {
+  for (const at of repos) {
+    git(at.repo, "checkout", "-q", "-B", base, `refs/remotes/origin/${base}`);
+    git(at.repo, "branch", "--set-upstream-to", `origin/${base}`, base);
+    at.main = base;
+  }
+}
+function switchClones(state, selections, policy, baseRepos = []) {
+  if (ownTerminals(state).includes(process.env.HC_TERMINAL_ID)) refuse("Switching repositories stops this project's agents. Run it from another terminal.");
+  if (state.tasks.some((t) => t.launching)) refuse("An agent is starting. Try again in a minute.");
+  const sources = selections.map(({ at, from }) => {
+    const records = repoTrees(state.project, at.repo), ids = new Set(state.tasks.filter((t) => (t.repo ?? null) === (at.id ?? null)).map((t) => t.id));
+    const trees = records.filter((tree) => ids.has(tree.id));
+    for (const tree of trees) {
+      const dir = path.dirname(tree.link), branch = git(dir, "branch", "--show-current");
+      if (branch && branch !== `factory/${tree.id}`) refuse(`${dir} is on ${branch}; use factory/${tree.id} or detach HEAD before switching.`);
+      git(dir, "rev-parse", "--verify", "HEAD^{commit}");
+    }
+    return { at, from, trees, merging: records.filter((tree) => tree.id.startsWith("_merge")).map((tree) => path.dirname(tree.link)) };
+  });
+  const plans = [];
+  try {
+    for (const { at, from, trees, merging } of sources) {
+      const repo = path.join(canonicalPath(path.join(WORKSPACES, state.project)), at.id ? `_repo-${at.id}` : "_repo"), build = `${repo}.building`;
+      const source = fs.realpathSync(at.repo);
+      if (fs.existsSync(repo) && repo !== source) refuse(`${repo} already exists. Move it aside before retrying.`);
+      const record = uploadClone(from, build, policy.base);
+      const plan = { old: at.repo, repo, build, from, id: at.id, record: state.uploads?.repositories?.[at.repo], push: record,
+        backup: repo === source ? `${repo}-old-${randomUUID()}` : null, trees, merging };
+      plans.push(plan);
+      keepCommits(state, at, build, trees);
+      const common = path.resolve(at.repo, git(at.repo, "rev-parse", "--git-common-dir")), file = path.join(common, "info/exclude");
+      if (fs.existsSync(file)) fs.copyFileSync(file, path.join(build, ".git/info/exclude"));
+      exclude(build);
+    }
+    checkoutBases(baseRepos, policy.base);
+  } catch (e) {
+    for (const plan of plans) fs.rmSync(plan.build, { recursive: true, force: true });
+    throw e;
+  }
+  const mainChanged = plans.some((p) => !p.id), affected = state.tasks.filter((t) => plans.some((p) => (p.id ?? null) === (t.repo ?? null)));
+  const terminals = [...(mainChanged ? managersOf(state).map((m) => m.terminal) : []), ...affected.flatMap((t) => [t.terminal, t.reviewer])].filter(Boolean);
+  terminals.forEach(kill);
+  // Agents may have written objects while the clones were being built. Copy their final objects, refs and index.
+  for (const plan of plans) {
+    const at = plan.id ? homeOf(state, plan.id) : state;
+    keepCommits(state, at, plan.build, plan.trees);
+    for (const tree of plan.trees) copyTree(at.repo, plan.build, tree);
+  }
+  for (const t of affected) Object.assign(t, { terminal: null, reviewer: null, status: { working: "stopped", review: "submitted" }[t.status] ?? t.status });
+  const repositories = { ...(state.uploads?.repositories ?? {}) };
+  for (const plan of plans) {
+    const at = plan.id ? homeOf(state, plan.id) : state;
+    if (!plan.id) {
+      const old = plan.backup ?? plan.old;
+      const notice = `The repository is now ${plan.repo} (branch \`${policy.base}\`). ${old} isn't used any more. Task folders and records were kept. Start stopped tasks again; earlier messages may name the old repository.`;
+      state.manager = movedManager(state.manager, plan.old, plan.repo, notice);
+      state.managers = (state.managers ?? []).map((m) => movedManager(m, plan.old, plan.repo, notice));
+    }
+    delete repositories[at.repo];
+    repositories[plan.repo] = { ...plan.push, branches: plan.record?.branches ?? {} };
+    Object.assign(at, { repo: plan.repo, from: plan.from, main: policy.base });
+  }
+  for (const at of [state, ...(state.repos ?? [])]) repositories[at.repo] ??= pushRecord(at.repo);
+  state.uploads = { ...policy, repositories };
+  state.updated = Date.now();
+  const file = switchFile(state.project);
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ state, plans, terminals }));
+  fs.renameSync(`${file}.tmp`, file);
+  finishSwitch(state.project);
+  return mainChanged;
+}
 commands.uploads = ({ values }) => {
   const project = currentProject(values.project);
-  if (!["base", "pattern", "message", "none"].some((k) => values[k] !== undefined)) return say(JSON.stringify(load(project).uploads ?? null, null, 2));
+  if (!["base", "pattern", "message", "none", "from"].some((k) => values[k] !== undefined)) return say(JSON.stringify(load(project).uploads ?? null, null, 2));
   uploadOwner();
-  mutate(project, (s) => {
-    if (values.none) {
-      for (const [repo, record] of Object.entries(s.uploads?.repositories ?? {})) restorePush(repo, record);
-      delete s.uploads;
-      for (const task of s.tasks) if (task.status !== "done") { delete task.branch; delete task.base; delete task.follows; }
-      return;
-    }
-    const { base, pattern, message } = values;
-    if (!base || !pattern || !message) refuse("Pass --base, --pattern and --message together.");
-    git(s.repo, "check-ref-format", "--branch", base);
-    let names; try { names = new RegExp(pattern); new RegExp(message); } catch { refuse("Upload patterns must be valid regular expressions."); }
-    if (names.test(base)) refuse("The branch pattern matches the base.");
-    const repos = [s, ...(s.repos ?? [])];
-    for (const { repo } of repos) { uploadClone(repo, project); git(repo, "remote", "get-url", "origin"); }
-    const repositories = s.uploads?.repositories ?? {};
-    for (const { repo } of repos) repositories[repo] ??= blockPush(repo);
-    s.uploads = { base, pattern, message, repositories };
-  });
-  say(values.none ? "Uploads off; push addresses restored." : "Uploads on; ordinary git push is disabled. Use factory upload.");
+  withLock(project, () => {
+    let reopen = false;
+    withLock(project, () => {
+      if (fs.existsSync(switchFile(project))) { reopen = finishSwitch(project); return; }
+      const s = load(project);
+      if (values.none) {
+        for (const [repo, record] of Object.entries(s.uploads?.repositories ?? {})) restorePush(repo, record);
+        delete s.uploads;
+        for (const task of s.tasks) if (task.status !== "done") { delete task.branch; delete task.base; delete task.follows; }
+        save(s);
+        return;
+      }
+      if (values.from !== undefined) {
+        if (!s.uploads) refuse("Set factory uploads first.");
+        if (["base", "pattern", "message"].some((k) => values[k] !== undefined)) refuse("Use --from separately from upload settings.");
+        const at = values.repo ? homeOf(s, values.repo) : s;
+        const { repo: from } = existingRepo(expand(values.from), true, { project, repo: at.repo });
+        if (git(from, "remote", "get-url", "origin") !== git(at.repo, "remote", "get-url", "origin")) refuse("The origin URLs differ; nothing was switched.");
+        reopen = switchClones(s, [{ at, from }], s.uploads);
+        return;
+      }
+      const { base, pattern, message } = values;
+      if (!base || !pattern || !message) refuse("Pass --base, --pattern and --message together.");
+      git(s.repo, "check-ref-format", "--branch", base);
+      let names; try { names = new RegExp(pattern); new RegExp(message); } catch { refuse("Upload patterns must be valid regular expressions."); }
+      if (names.test(base)) refuse("The branch pattern matches the base.");
+      const policy = { base, pattern, message }, selections = [s, ...(s.repos ?? [])].filter((at) => !at.from).map((at) => ({ at, from: at.repo }));
+      const baseRepos = [s, ...(s.repos ?? [])].filter((at) => at.from && (at.main !== base || (s.uploads && s.uploads.base !== base)));
+      fetchBases(baseRepos, base);
+      if (selections.length) reopen = switchClones(s, selections, policy, baseRepos);
+      else {
+        checkoutBases(baseRepos, base);
+        const repositories = s.uploads?.repositories ?? {};
+        for (const at of [s, ...(s.repos ?? [])]) repositories[at.repo] ??= blockPush(at.repo);
+        s.uploads = { ...policy, repositories }; save(s);
+      }
+    });
+    say(!load(project).uploads ? `Uploads off; push addresses restored. Repository: ${load(project).repo}.` : "Uploads on; ordinary git push is disabled. Use factory upload.");
+    if (reopen && !values["no-open"]) commands.open({ values, positionals: [project] });
+  }, "merge.lock");
 };
 // The one branch a task may push.
 function checkBranch(policy, repo, branch) {
@@ -1057,6 +1271,11 @@ function hostState(state, repo, branch) {
   const { base, repositories } = state.uploads, ref = `refs/remotes/origin/${base}`;
   git(repo, "fetch", "--no-tags", "origin", `+refs/heads/${base}:${ref}`);
   const head = git(repo, "rev-parse", ref);
+  if ([state, ...(state.repos ?? [])].some((at) => at.repo === repo && at.from)
+    && git(repo, "branch", "--show-current") === base && !git(repo, "status", "--porcelain")
+    && exec("git", ["-C", repo, "merge-base", "--is-ancestor", base, head]).code === 0) {
+    git(repo, "merge", "-q", "--ff-only", head);
+  }
   if (!branch) return { base: head }; // a task from before uploads
   checkBranch(state.uploads, repo, branch);
   const last = repositories[repo].branches[branch], there = git(repo, "ls-remote", "--refs", "origin", `refs/heads/${branch}`).split(/\s/)[0];
@@ -1109,11 +1328,56 @@ commands.upload = (args) => {
 const sessionDir = (repo) => path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude"), "projects", repo.replace(/[^a-zA-Z0-9]/g, "-"));
 const ownTerminals = (state) => [...managersOf(state).map((m) => m.terminal), ...state.tasks.flatMap((t) => [t.terminal, t.reviewer])].filter(Boolean);
 
+function repoTrees(project, repo) {
+  const root = path.join(WORKSPACES, project), common = fs.realpathSync(path.resolve(repo, git(repo, "rev-parse", "--git-common-dir")));
+  return (fs.existsSync(root) ? fs.readdirSync(root) : []).filter((id) => !id.startsWith("_repo"))
+    .flatMap((id) => {
+      try {
+        const dir = path.join(root, id), file = path.join(dir, ".git");
+        if (!fs.lstatSync(file).isFile()) return [];
+        const parsed = exec("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]);
+        if (parsed.code !== 0) return [];
+        const [adminPath, commonPath] = parsed.out.split("\n"), admin = fs.realpathSync(adminPath), link = fs.realpathSync(file);
+        if (fs.realpathSync(commonPath) !== common || path.dirname(admin) !== path.join(common, "worktrees")) return [];
+        const registered = fs.readFileSync(path.join(admin, "gitdir"), "utf8").trim();
+        if (!fs.existsSync(registered) || fs.realpathSync(registered) !== link) return [];
+        return [{ id, record: path.basename(admin), link }];
+      } catch (e) {
+        if (["ENOENT", "ENOTDIR", "EACCES", "EISDIR", "ELOOP", "ENAMETOOLONG"].includes(e.code)) return [];
+        throw e;
+      }
+    });
+}
+function copyTree(source, repo, tree) {
+  const common = path.resolve(source, git(source, "rev-parse", "--git-common-dir"));
+  fs.cpSync(path.join(common, "worktrees", tree.record), path.join(repo, ".git/worktrees", tree.record), {
+    recursive: true, filter: (f) => !path.basename(f).startsWith("fsmonitor--daemon") });
+}
+function linkTree(repo, { record, link }) {
+  link = fs.realpathSync(link);
+  const admin = path.join(repo, ".git/worktrees", record);
+  fs.writeFileSync(path.join(admin, "gitdir"), `${link}\n`);
+  fs.writeFileSync(link, `gitdir: ${admin}\n`);
+}
+function movedManager(manager, source, folder, notice) {
+  const oldSession = [sessionDir(canonicalPath(source)), sessionDir(source)].find((dir) => fs.existsSync(path.join(dir, `${manager.session}.jsonl`)));
+  const newSession = sessionDir(canonicalPath(folder)), resumable = Boolean(oldSession);
+  if (resumable && oldSession !== newSession) for (const file of [`${manager.session}.jsonl`, manager.session]) {
+    if (fs.existsSync(path.join(oldSession, file))) fs.cpSync(path.join(oldSession, file), path.join(newSession, file), { recursive: true });
+  }
+  return { ...manager, terminal: null, started: manager.started && resumable, notice };
+}
+
+function copyObjects(from, to) {
+  const objects = path.resolve(from, git(from, "rev-parse", "--git-common-dir"), "objects");
+  for (const entry of fs.readdirSync(objects)) {
+    if (entry !== "info") fs.cpSync(path.join(objects, entry), path.join(to, ".git/objects", entry), { recursive: true, force: false });
+  }
+}
+
 // The tree `to` gets: its own changes since `base` plus the project's. Objects are only added, never replaced.
 function mergedTree(from, to, main, base) {
-  for (const entry of fs.readdirSync(path.join(from, ".git/objects"))) {
-    if (entry !== "info") fs.cpSync(path.join(from, ".git/objects", entry), path.join(to, ".git/objects", entry), { recursive: true, force: false });
-  }
+  copyObjects(from, to);
   const theirs = git(from, "rev-parse", main), ours = git(to, "rev-parse", "HEAD");
   const related = exec("git", ["-C", to, "merge-base", ours, theirs]);
   const start = base ? exec("git", ["-C", to, "rev-parse", "-q", "--verify", `${base}^{commit}`]).out : related.out;
@@ -1146,11 +1410,8 @@ commands.move = ({ values, positionals: [from, to] }) => {
     if (there && there !== sha) refuse(`${repo} already has a different ${ref.slice(11)}.`);
   }
   // Worktree folders keep their uncommitted files; only git's records of them are rewritten.
-  const trees = (fs.existsSync(oldTrees) ? fs.readdirSync(oldTrees) : []).filter((id) => fs.existsSync(path.join(oldTrees, id, ".git"))).map((id) => {
-    const record = path.basename(fs.readFileSync(path.join(oldTrees, id, ".git"), "utf8").trim());
-    if (fs.existsSync(path.join(repo, ".git/worktrees", record))) refuse(`${repo} already has a worktree named ${record}.`);
-    return { id, record };
-  });
+  const trees = repoTrees(from, source);
+  for (const { record } of trees) if (fs.existsSync(path.join(repo, ".git/worktrees", record))) refuse(`${repo} already has a worktree named ${record}.`);
   mergedTree(source, repo, state.main, values.base); // refuses before anything stops
 
   managersOf(state).forEach((m) => kill(m.terminal));
@@ -1167,24 +1428,18 @@ commands.move = ({ values, positionals: [from, to] }) => {
     fs.appendFileSync(path.join(repo, ".git/info/exclude"), `\n${[REPORT, ...loose.map((f) => `/${f}`)].join("\n")}\n`);
     for (const [ref, sha] of branches()) git(repo, "update-ref", ref, sha);
 
-    if (fs.existsSync(oldTrees)) fs.renameSync(oldTrees, newTrees); else fs.mkdirSync(newTrees, { recursive: true });
-    for (const { id, record } of trees) {
-      const admin = path.join(repo, ".git/worktrees", record), link = path.join(newTrees, id, ".git");
-      fs.cpSync(path.join(source, ".git/worktrees", record), admin, { recursive: true, filter: (f) => !path.basename(f).startsWith("fsmonitor--daemon") });
-      fs.writeFileSync(path.join(admin, "gitdir"), `${link}\n`);
-      fs.writeFileSync(link, `gitdir: ${admin}\n`);
+    fs.mkdirSync(newTrees, { recursive: true });
+    for (const { id } of trees) fs.renameSync(path.join(oldTrees, id), path.join(newTrees, id));
+    if (fs.existsSync(oldTrees) && !fs.readdirSync(oldTrees).length) fs.rmdirSync(oldTrees);
+    for (const tree of trees) {
+      copyTree(source, repo, tree);
+      linkTree(repo, { ...tree, link: path.join(newTrees, tree.id, ".git") });
     }
     git(source, "worktree", "prune");
 
-    const oldSession = sessionDir(source), newSession = sessionDir(repo);
-    const resumable = (session) => fs.existsSync(path.join(oldSession, `${session}.jsonl`));
-    for (const { session } of managersOf(now)) if (resumable(session)) for (const file of [`${session}.jsonl`, session]) {
-      if (fs.existsSync(path.join(oldSession, file))) fs.cpSync(path.join(oldSession, file), path.join(newSession, file), { recursive: true });
-    }
-
     fs.cpSync(stateDir(from), stateDir(to), { recursive: true, filter: (f) => !["lock", "merge.lock", "state.json"].includes(path.basename(f)) });
-    const moved = (m) => ({ ...m, terminal: null, started: m.started && resumable(m.session),
-      notice: `The person moved this project from "${from}" to "${to}". The repository is now ${repo} (branch \`${main}\`), which was ${to}'s own repo and now has the history of both. Worktrees are in ${newTrees}, with their uncommitted files. ${source} is an old copy: don't use it. All agents were stopped, so start the stopped tasks again. Earlier messages, task specs and docs may still name the old paths.` });
+    delete now.from;
+    const moved = (m) => movedManager(m, source, repo, `The person moved this project from "${from}" to "${to}". The repository is now ${repo} (branch \`${main}\`), which was ${to}'s own repo and now has the history of both. Worktrees are in ${newTrees}, with their uncommitted files. ${source} is an old copy: don't use it. All agents were stopped, so start the stopped tasks again. Earlier messages, task specs and docs may still name the old paths.`);
     save({ ...now, project: to, repo, main, updated: Date.now(), manager: moved(now.manager), managers: (now.managers ?? []).map(moved) });
     fs.rmSync(stateDir(from), { recursive: true });
   });
@@ -1208,7 +1463,7 @@ commands.manager = ({ positionals: [project, id = LEAD] }) => {
       : `You are one of several managers. You are responsible only for: ${manager.duty}\nThe lead manager has the rest. Where these instructions say the project, read your responsibility. Finishing (\`factory finish\`) reports your part to the lead and leaves the project open.`,
     roles: Object.entries(config.roles).filter(([k, r]) => !["manager", "reviewer"].includes(k) && allowed(r, project)).map(([k, r]) => `- \`${k}\` (${r.model}): ${r.use}`).join("\n") });
   const r = spawnSync("claude", ["--model", role.model, "--effort", role.effort, "--permission-mode", "auto",
-    "--settings", claudeSettings(project), "--append-system-prompt", system, ...start],
+    "--settings", claudeSettings(project, {}, { manager: true }), "--append-system-prompt", system, ...start],
   { stdio: "inherit", cwd: state.repo, env: { ...process.env, FACTORY_PROJECT: project } });
   process.exitCode = r.status ?? 1;
 };
@@ -2456,11 +2711,14 @@ commands.repo = ({ values, positionals: [id, dir] }) => {
   if (values.detach) return detach(project, id);
   if (!id) return say((load(project).repos ?? []).map((r) => `${r.id}: ${r.repo} (${r.main}), check: ${r.check ?? "none set"}`).join("\n") || "none attached");
   if (!/^[a-z][a-z0-9-]{0,15}$/.test(id) || !dir) refuse(`Usage: ${SELF} repo <id> <folder> [--check "..."]`);
-  const at = existingRepo(expand(dir));
-  exclude(at.repo);
+  const at = existingRepo(expand(dir), Boolean(load(project).uploads));
   mutate(project, (s) => {
     if (s.repos?.some((r) => r.id === id)) refuse(`${project} already has a repository "${id}".`);
-    if (s.uploads) { uploadClone(at.repo, project); s.uploads.repositories[at.repo] = blockPush(at.repo); }
+    if (s.uploads) {
+      const from = at.repo, repo = path.join(canonicalPath(path.join(WORKSPACES, project)), `_repo-${id}`);
+      s.uploads.repositories[repo] = uploadClone(from, repo, s.uploads.base);
+      Object.assign(at, { repo, from, main: s.uploads.base });
+    } else exclude(at.repo);
     (s.repos ??= []).push({ id, ...at, check: values.check ?? null });
   });
   say(`Attached ${at.repo} on ${at.main}. Tasks for it: ${SELF} add <task> --repo ${id} ...`);
@@ -2473,10 +2731,10 @@ function detach(project, id) {
     const at = homeOf(s, id || refuse(`Usage: ${SELF} repo <id> --detach`));
     const open = s.tasks.filter((t) => t.repo === id && !t.archived && t.status !== "done").map((t) => `${t.id} (${t.status})`);
     if (open.length) refuse(`Tasks still work in ${id}: ${open.join(", ")}. Finish or drop them first.`);
-    const ours = path.join(fs.existsSync(WORKSPACES) ? fs.realpathSync(WORKSPACES) : WORKSPACES, project) + path.sep;
+    const ours = canonicalPath(path.join(WORKSPACES, project)) + path.sep, repo = fs.realpathSync(at.repo);
     const trees = git(at.repo, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith(`worktree ${ours}`)).map((l) => l.slice(9));
     const merging = trees.find((t) => t === `${ours}_merge-${id}`); // merge's own, not a task's
-    const others = trees.filter((t) => t !== merging);
+    const others = trees.filter((t) => t !== merging && t !== repo);
     if (others.length) refuse(`${project} still has worktrees of ${at.repo}: ${others.join(", ")}. Remove them first: git -C ${quote(at.repo)} worktree remove <folder>`);
     if (merging) {
       if (fs.existsSync(merging) && git(merging, "status", "--porcelain")) refuse(`${merging} has uncommitted changes. Clear them first.`);
@@ -2802,6 +3060,8 @@ Used by the manager
   rework <task> [text]            send it back (default: the reviewer's notes)
   uploads [--base b --pattern regex --message regex | --none]
                                   show, set or disable upload settings (person and Jiyu only)
+  uploads --from folder [--repo id] --project p
+                                  switch to a checkout with the same origin, keeping tasks and sessions
   upload <task> --message text [--dry]
                                   push approved work as one commit to the task's branch (person and Jiyu only)
   sync <task>                     bring main (uploads on: the base, or a follow-up's branch) into its worktree
@@ -2878,6 +3138,13 @@ function main([command, ...argv]) {
   if (args.values.questions !== undefined && !(["ask", "raise", "chat"].includes(command) || (command === "home" && ["say", "propose", "reply"].includes(args.positionals[0])))) refuse("--questions is for ask, raise, chat or Home questions.");
   if (args.values.answers !== undefined && !(command === "home" && args.positionals[0] === "answer")) refuse("--answers is for home answer <card>.");
   uploadCommand = ["upload", "uploads"].includes(command);
+  const interrupted = projects().filter((p) => fs.existsSync(switchFile(p)));
+  if (interrupted.length && command !== "uploads") {
+    let project;
+    try { project = currentProject(command === "move" ? args.positionals[0] : args.values.project); }
+    catch (e) { if (!(e instanceof Refusal) && e.code !== "ENOENT") throw e; }
+    if (interrupted.includes(project)) refuse(`An interrupted repository switch needs: factory uploads --from <folder> --project ${project} --no-open`);
+  }
   logCaller(command, args);
   commands[command](args);
 }

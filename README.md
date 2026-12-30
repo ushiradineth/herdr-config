@@ -61,6 +61,11 @@ The root `.gitignore` allows named root files, `licenses/`, `home/`, and only `c
 entry directly in `factory/`. `home/.gitignore` controls `home/`, including files in our mods and
 layouts. Unknown files directly in `home/`, `home/data/` and local configuration stay ignored.
 
+`"pushes": ["my-project"]` lets the managers of the listed projects run exactly
+`git push origin main` in the project's repository without a permission prompt. Every other push
+still asks, as do workers, reviewers and Jiyu. A running manager gets an added project at its next
+start; a removed one asks again at once.
+
 ## Checks and mod development
 
 Run the repository checks with:
@@ -210,11 +215,20 @@ gives it up, once its tasks are done or archived, so that another project can ad
 
 `factory uploads --base dev --pattern '^ABC-[0-9]+$' --message '^ABC-[0-9]+: '` (the person or Jiyu)
 makes a project upload reviewed work to a branch on `origin`; nothing merges here. `factory uploads`
-shows the rules. `--none` turns them off, restores push addresses and drops the branch and base of
-unfinished tasks. Every repository, attached ones too, must be a direct clone in `projectsDir` with
-its own `.git` and linked worktrees only under the project's `workspacesDir` folder. Their push
-addresses are disabled and factory skips their hooks. These are accident guards, not a security
-boundary.
+shows the rules. Factory works in its own clone at `<workspacesDir>/<project>/_repo` (attached
+repositories: `_repo-<id>`). Your checkout can be anywhere, on any branch, with work in progress;
+factory only reads it. The clone uses its origin, resolved Git identity and SSH command, fetches the
+base from the host, and disables ordinary push. Factory skips hooks in its clones. These are
+accident guards, not a security boundary.
+
+With uploads on, `factory uploads --from <folder> [--repo <id>] --project p` (the person or Jiyu)
+switches a repository to a clone of that checkout, with the same origin. Tasks, dirty worktrees,
+upload records and manager sessions carry over. Agents stop; the lead reopens unless `--no-open`.
+For an attached repository, only its task agents stop. The previous folder is kept; replacing an own
+clone keeps the previous one beside it as `_repo*-old-<id>`. Retry the same command after an
+interrupted switch; it resumes or gives a recovery instruction. Existing projects using a clone in
+`projectsDir` keep working until switched. `--none` turns uploads off, restores push addresses and
+leaves the project in its current repository; it drops the branch and base of unfinished tasks.
 
 Each task has one branch, the only one it can push:
 
