@@ -67,6 +67,8 @@ const isPicture = (line) => PICTURE.test(line) && !line.match(PASTED);
 const picturesIn = (text) => (text ?? "").split("\n").flatMap((line) => (isPicture(line) ? [line] : (line.match(PASTED) ?? []).map(bare)));
 const wordsIn = (text) => { let n = 0; return text.split("\n").filter((line) => !isPicture(line)).join("\n").replace(PASTED, () => `[Image ${++n}]`).trim(); };
 const titleOf = (text) => wordsIn(text).split("\n").find((line) => line.trim()) ?? "Picture";
+// The card in a conversation that still waits for the person: until answered or closed, read or not.
+const openCard = (messages) => messages?.findLast((m) => m.questions && !m.answeredAt && !m.closedAt);
 const previewText = (m) => m.questions ? m.introduction || m.questions[0].question : m.text;
 const quoteText = (m) => [...plain(wordsIn(previewText(m)))].slice(0, 200).join("") || "Picture";
 // Herdr draws pictures only from its own folder, so each one shown has a small copy there, named after its path.
@@ -533,12 +535,12 @@ export default class FactoryHome extends View {
   chatWith(key) {
     if (key === "jiyu") {
       const thread = this.page.chat ?? [], last = thread.at(-1);
-      return { id: key, name: "Jiyu", thread, fresh: last?.by === "jiyu" && last.at > (this.page.read?.jiyu ?? 0) };
+      return { id: key, name: "Jiyu", thread, asks: openCard(thread), fresh: last?.by === "jiyu" && last.at > (this.page.read?.jiyu ?? 0) };
     }
     for (const project of this.projects) for (const m of managersOf(project)) {
       if (`${project.project}/${m.id}` !== key) continue;
       const thread = (project.chat ?? []).filter((x) => x.manager === m.id), last = thread.at(-1);
-      const asks = Boolean(m.question) && m.question.with !== "jiyu";
+      const asks = m.question && m.question.with !== "jiyu" ? m.question : openCard(thread); // what waits
       return { id: key, project, manager: m, thread, asks, fresh: last?.by === "manager" && last.at > (this.page.read?.[key] ?? 0),
         name: m.title.toLowerCase().includes(project.project.toLowerCase()) ? m.title : `${project.project[0].toUpperCase()}${project.project.slice(1)}'s ${m.title}` };
     }
@@ -576,9 +578,9 @@ export default class FactoryHome extends View {
 
   // Someone who wrote or asks: a click opens the chat.
   caller(t, x) {
-    return this.line(t, `home-chat-${x.id}`, (_e, cx) => this.show(x.id, cx)).child(this.dot(t, t.accent)).child(this.mark(t, x.project))
-      .child(div().flex_none().text_color(t.foreground).child(x.name))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(plain(wordsIn(previewText(x.asks ? x.manager.question : x.thread.at(-1))))));
+    return this.line(t, `home-chat-${x.id}`, (_e, cx) => this.show(x.id, cx)).child(this.dot(t, t.accent)).child(x.project ? this.mark(t, x.project) : this.face(t, 16))
+      .child(div().flex_none().max_w(180).truncate().text_color(t.foreground).child(x.name))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(plain(wordsIn(previewText(x.asks || x.thread.at(-1))))));
   }
 
   // A command an agent waits to have allowed. Allow and Deny answer exactly what is shown, or nothing.
@@ -646,6 +648,8 @@ export default class FactoryHome extends View {
         .child(div().flex_none().text_color(t.foreground).child(`${project.project} · ${who}`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(x.report?.msg ?? (x.status === "error" ? "Hit an error" : "Needs you")));
     };
+    const jiyu = this.chatWith("jiyu");
+    if (jiyu.asks && !(this.hasCenter() && this.open === "jiyu")) questions.push(this.caller(t, jiyu));
     for (const p of this.projects) {
       for (const m of managersOf(p)) {
         const x = live.get(m.terminal);
@@ -663,6 +667,10 @@ export default class FactoryHome extends View {
         const x = live.get(agentOf(task));
         if (isStuck(x)) stuck.push(agent(x.address, p, task.status === "review" ? `${task.id} review` : task.id, x));
       }
+    }
+    for (const x of this.list()) {
+      const card = openCard(x.thread);
+      if (card) questions.push(this.caller(t, { id: x.id, name: x.title ?? titleOf(x.text), asks: card }));
     }
     const rows = [...questions, ...stuck];
     if (quiet.length) rows.push(div().text_size(12).text_color(t.dim).child(`Jiyu is on ${quiet.length === 1 ? "a question" : `${quiet.length} questions`} from ${[...new Set(quiet)].join(", ")}`));
@@ -684,7 +692,7 @@ export default class FactoryHome extends View {
     if (x.status === "review") return ["Your call", t.accent, 0];
     if (x.hold) return ["On hold", t.dim, 5];
     if (x.ready) return ["Ready to try", t.accent, 1];
-    if (x.status === "yours" || x.needs || asks) return ["Needs you", t.accent, 1];
+    if (x.status === "yours" || x.needs || asks || openCard(x.thread)) return ["Needs you", t.accent, 1];
     if (x.status === "jiyu") return ["With Jiyu", t.muted, 2];
     if (x.status === "complete") return [x.summary ? "Complete" : "Jiyu finishes it", t.done, 6];
     return at?.taken ? ["In progress", t.working, 3] : ["Waiting", t.muted, 4];
@@ -810,9 +818,9 @@ export default class FactoryHome extends View {
   }
 
   // Jiyu's picture is `picture` in home.json, else a letter.
-  face(t) {
-    return this.page.picture ? image(this.page.picture).size(24).flex_none().rounded_full()
-      : h_flex().size(24).flex_none().rounded_full().items_center().justify_center().bg(t.accent).text_size(11).font_bold().text_color(t.solid_foreground).child("J");
+  face(t, size = 24) {
+    return this.page.picture ? image(this.page.picture).size(size).flex_none().rounded_full()
+      : h_flex().size(size).flex_none().rounded_full().items_center().justify_center().bg(t.accent).text_size(size < 24 ? 9.5 : 11).font_bold().text_color(t.solid_foreground).child("J");
   }
 
   // An issue's line. A click opens its conversation, or closes it.
@@ -974,7 +982,7 @@ export default class FactoryHome extends View {
   managers(t, live) {
     const all = this.projects.flatMap((p) => managersOf(p).map((m) => this.chatWith(`${p.project}/${m.id}`))).filter((x) => live.has(x.manager.terminal));
     const jiyu = this.chatWith("jiyu");
-    if (!this.hasCenter() || this.open !== "jiyu" && jiyu.fresh) all.unshift(jiyu);
+    if (!this.hasCenter() || this.open !== "jiyu" && (jiyu.fresh || jiyu.asks)) all.unshift(jiyu);
     return h_flex().w_full().flex_none().flex_wrap().gap(6).px(18).children(all.map((x) => h_flex().id(`home-manager-${x.id}`).h(26).pl(5).pr(9).gap(6).flex_none().items_center().rounded(7).border_1()
       .border_color(t.border).bg(x.id === this.open && this.hasCenter() ? t.selected : t.raised).text_size(12).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`Chat with ${x.name}`)
       .on_click((_e, cx) => this.show(x.id === this.open && this.hasCenter() ? null : x.id, cx)).child(x.id === "jiyu" ? this.face(t) : this.mark(t, x.project)).child(x.id === "jiyu" ? "Jiyu" : x.manager.title).when(x.fresh || x.asks, (el) => el.child(this.dot(t, t.accent)))));
