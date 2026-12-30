@@ -204,9 +204,25 @@ refuses another answer.
 
 ## Who is calling
 
-`factory` also tells the caller by its parent processes. When that disagrees with `HC_TERMINAL_ID`,
-or can't be told, one line goes to `log.jsonl` in `~/.local/state/factory-callers`: the last 1000,
-command names only. It is log only: `wouldRefuse` changes nothing.
+`factory` identifies the caller from its parent processes once per run. Home actions, sector changes
+(including `--sector`), `allow`, `deny`, `chat`, `tell`, `raise`, `take`, `report`, `ask`, `answer`
+and `verdict` use that identity. Home and sectors are for the person and Jiyu; Home card answers and
+command approvals are for the person; chat is for the person and that project's managers. The other
+messaging commands keep their existing rights, but refuse an agent claiming another identity through
+`HC_TERMINAL_ID`, including clearing it to claim to be the person.
+
+A direct child of Herdr.app is the person. When `herdr-core` is in the ancestry, only the nearest
+terminal reported by `hc` determines the caller; a shell without an agent is the person. An app
+above the core cannot establish identity. Without a core ancestor, a terminal known to `hc` still
+takes precedence; otherwise an ordinary `.app` ancestor establishes the person, even when `hc`
+cannot be reached.
+
+Lookup allows three seconds per attempt and retries once. An unknown caller is refused with "Can't
+tell who is calling. Run it from its own terminal." Nothing changes. Other commands, including
+background delivery, do not perform this lookup. Only refusals about caller identity or permissions
+record the time, command, claimed and found identities in `${stateDir}-callers/log.jsonl` (default
+`~/.local/state/factory-callers/log.jsonl`), limited to the last 1000 lines. Usage errors do not
+enter that log.
 
 `factory repo <id> <folder>` attaches another repository to a project; `factory repo <id> --detach`
 gives it up, once its tasks are done or archived, so that another project can adopt it.
