@@ -144,9 +144,9 @@ function questionMessage(words, values, max, what = "A message") {
   return { text: [intro, questionLines(questions)].filter(Boolean).join("\n"), introduction: intro, questions, card: randomUUID() };
 }
 const openCard = (messages) => messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).sort((a, b) => a.at - b.at).at(-1);
-const cardNotice = (messages) => {
+const cardNotice = (messages, issue) => {
   const card = openCard(messages);
-  return card ? `\n\nYour card is still open. If this answers it: ${SELF} withdraw${card.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}` : "";
+  return card ? `\n\nYour card is still open. If this answers it: ${SELF} withdraw${issue ? ` ${issue}` : ""}${card.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}` : "";
 };
 const closeCards = (messages) => { for (const m of messages) if (m?.card && !m.closedAt && !m.answeredAt) m.closedAt = Date.now(); };
 const projectMessages = (s, id) => [...(s.chat ?? []).filter((m) => m.manager === id), (id === LEAD ? s : managerRef(s, id)).question].filter(Boolean);
@@ -1835,7 +1835,8 @@ const HOME = {
     write(issue, "person", words, values);
     if (name !== undefined) issue.title = name;
     if (issue.status === "review") issue.status = "jiyu";
-    if (!openCard(issue.thread)) Object.assign(issue, { needs: false, ready: false });
+    if (!openCard(issue.thread)) issue.needs = false;
+    issue.ready = false;
     return { ring: true, now: issue.urgent };
   },
   accept: (home, [id]) => {
@@ -1864,7 +1865,7 @@ const HOME = {
       : ["jiyu", "review"].includes(issue.status) ? `Look into it, then: ${SELF} home propose ${id} "<your thoughts, concerns and plan>" [--project p]. Hand nothing over before they accept.`
         : issue.status === "handed" ? `${holders.map((h) => `${h.name} has it. Pass on what it needs: ${h.tell}.`).join("\n")} Answer: ${SELF} home reply ${id} "..."`
           : `Accepted. Hand it over: ${SELF} home hand ${id} --project ${issue.project ?? "<p>"} "<goal, reasons, limits>". Or do it yourself and: ${SELF} home complete ${id} "<what happened>". Answer: ${SELF} home reply ${id} "..."`;
-    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
+    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread, id)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
   },
   // The person wants this one before the others.
   urgent: (home, [id]) => {
