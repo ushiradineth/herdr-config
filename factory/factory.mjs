@@ -45,6 +45,8 @@ const REPORT = ".factory-report.md";
 const SELF = "factory";
 
 class Refusal extends Error {}
+class CallerRefusal extends Refusal {}
+const refuseCaller = (message) => { throw new CallerRefusal(message); };
 const refuse = (message) => { throw new Refusal(message); };
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const say = (text) => process.stdout.write(`${text}\n`);
@@ -164,9 +166,9 @@ function closeIssueCards(id) {
   }
 }
 function answerCard(card, file) {
-  if (isWorking() || isJiyu()) refuse("Only the person answers a card.");
+  if (isWorking() || isJiyu()) refuseCaller("Only the person answers a card.");
   const found = processCaller();
-  if (found.name !== "person") refuse("Only the person answers a card. Use Home or a terminal without an agent.");
+  if (found.name !== "person") refuseCaller("Only the person answers a card. Use Home or a terminal without an agent.");
   if (!card) refuse("Pass a card id.");
   if (!file) refuse("Pass --answers <file|->.");
   for (const project of projects()) {
@@ -827,7 +829,7 @@ commands.new = ({ values, positionals: [name] }) => {
 // The part of the person's life a factory belongs to (config.json: sectors). The sidebar groups them by it.
 // Limits may rest on it, so an agent can't choose one.
 function sectorOf(id) {
-  if (id !== undefined && isWorking()) refuse("Only the person and Jiyu choose a sector.");
+  if (id !== undefined && isWorking()) refuseCaller("Only the person and Jiyu choose a sector.");
   const known = Object.keys(config.sectors);
   return known.includes(id ?? known[0]) ? id ?? known[0] : refuse(`No sector "${id}". There is: ${known.join(", ")}.`);
 }
@@ -1775,7 +1777,7 @@ const HOME = {
   },
   // Jiyu picks up an issue: what is new in it, and what to do. Home shows Jiyu on it until Jiyu answers. The rest rings again.
   take: (home, [id]) => {
-    if (!isJiyu()) refuse("Only Jiyu takes an issue. A manager's is: take <n>.");
+    if (!isJiyu()) refuseCaller("Only Jiyu takes an issue. A manager's is: take <n>.");
     const issue = issueOf(home, id, ...OPEN, "complete"), { inbox } = issue, fresh = inbox ? issue.thread.slice(inbox.from) : [];
     const unfinished = issue.status === "complete" && !issue.summary;
     if (issue.status !== "complete" || unfinished) home.on = issue.id;
@@ -1852,8 +1854,9 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
   }
   // An approval here counts as the person's, so an agent of a factory can't give one.
   if (what === "answer") return answerCard(words[0], values.answers);
-  if (isWorking()) refuse("Home is the person's and Jiyu's. Use: report, learn, measure or ask.");
-  if (values.questions !== undefined && (!isJiyu() || (what === "reply" && !values.needs))) refuse("Questions on Home are for Jiyu's say, propose or reply --needs.");
+  if (isWorking()) refuseCaller("Home is the person's and Jiyu's. Use: report, learn, measure or ask.");
+  if (values.questions !== undefined && !isJiyu()) refuseCaller("Questions on Home are for Jiyu's say, propose or reply --needs.");
+  if (values.questions !== undefined && what === "reply" && !values.needs) refuse("Questions on Home are for Jiyu's say, propose or reply --needs.");
   if (what === "hand") return handOver(words, values);
   if (what === "done") return doneIssue(...words);
   if (what === "hold" || what === "resume") return holdIssue(words[0], what === "hold");
@@ -2018,23 +2021,26 @@ function lookupCaller(until) {
   }));
   const isApp = (pid) => /(?:^|\/)Herdr$/.test(rows.get(pid)?.command ?? "");
   // Home's mods are the app's own children: no terminal can be in between, so hc isn't asked.
-  if (isApp(process.ppid) && rows.get(process.ppid).parent === 1) return { name: "person" };
+  if (isApp(process.ppid)) return { name: "person" };
   const chain = new Set();
   for (let pid = process.pid; rows.has(pid) && !chain.has(pid); pid = rows.get(pid).parent) chain.add(pid);
-  // Ordinary terminal apps do not need Herdr to be running.
-  if (![...chain].some(isApp) && [...chain].some((pid) => /(?:^|\/)(?:[^/]+\.app\/Contents\/MacOS\/[^/]+|Terminal|iTerm2?|kitty|alacritty|wezterm-gui|ghostty)$/i.test(rows.get(pid).command))) return { name: "person" };
-  const get = (terminal) => JSON.parse(read("hc", ["get", "--json", terminal]));
-  // machine/t7 is on another machine: its pid means nothing here.
-  const live = new Map(JSON.parse(read("hc", ["ls", "--json"])).terminals.filter((t) => !t.address.includes("/")).map((t) => [t.address, t]));
-  for (const [terminal, brief] of live) {
-    live.set(terminal, brief.pid ? brief : { ...brief, ...get(terminal) });
+  const inCore = [...chain].some((pid) => /(?:^|\/)herdr-core$/.test(rows.get(pid).command));
+  try {
+    const get = (terminal) => JSON.parse(read("hc", ["get", "--json", terminal]));
+    // machine/t7 is on another machine: its pid means nothing here.
+    const live = new Map(JSON.parse(read("hc", ["ls", "--json"])).terminals.filter((t) => !t.address.includes("/")).map((t) => [t.address, t]));
+    for (const [terminal, brief] of live) {
+      live.set(terminal, brief.pid ? brief : { ...brief, ...get(terminal) });
+    }
+    for (const pid of chain) {
+      const terminal = [...live].find(([, t]) => t.pid === pid)?.[0];
+      if (terminal) return identityAt(terminal, live);
+    }
+  } catch (e) {
+    if (inCore) throw e;
   }
-  // Walk nearest first: an app ancestor never overrides a terminal in the chain.
-  for (const pid of chain) {
-    const terminal = [...live].find(([, t]) => t.pid === pid)?.[0];
-    if (terminal) return identityAt(terminal, live);
-  }
-  if ([...chain].some(isApp)) return { name: "person" };
+  // An app above herdr-core cannot turn an unrecognised terminal into the person.
+  if (!inCore && [...chain].some((pid) => /\.app\/Contents\/MacOS\//.test(rows.get(pid).command))) return { name: "person" };
   return { name: "unknown" };
 }
 
@@ -2043,12 +2049,12 @@ function checksCaller(command, args) {
   return ["chat", "allow", "deny", "answer", "tell", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
 }
 function enforceCaller(command, args, found, claimed) {
-  if (found.name === "unknown") refuse("Can't tell who is calling. Run it from its own terminal.");
-  if (found.name !== "person" && ["tell", "raise", "take", "report", "ask", "answer", "verdict"].includes(command) && claimed.name !== found.name) refuse("An agent must call from its own terminal. Nothing changed.");
+  if (found.name === "unknown") refuseCaller("Can't tell who is calling. Run it from its own terminal.");
+  if (found.name !== "person" && ["tell", "raise", "take", "report", "ask", "answer", "verdict"].includes(command) && claimed.name !== found.name) refuseCaller("An agent must call from its own terminal. Nothing changed.");
   // Existing command helpers keep their form; only checked commands use the detected terminal.
   if (found.terminal && found.name !== "person") process.env.HC_TERMINAL_ID = found.terminal;
   else delete process.env.HC_TERMINAL_ID;
-  if (args.values.sector !== undefined && isWorking()) refuse("Only the person and Jiyu choose a sector.");
+  if (args.values.sector !== undefined && isWorking()) refuseCaller("Only the person and Jiyu choose a sector.");
 }
 function logRefusal(command, args, found, claimed) {
   try {
@@ -2272,8 +2278,8 @@ commands.chat = ({ values, positionals: words }) => {
     alsoJiyu(`${project}'s ${titleOf(manager)} wrote to the person: ${text}`);
     return say("On Home for the person. Their answer arrives as your next message.");
   }
-  if (isJiyu() || isWorking()) refuse(`This is between the person and a manager. Use: ${SELF} tell --project ${project} "..."`);
-  if (values.questions !== undefined) refuse("Only a manager asks questions in this chat.");
+  if (isJiyu() || isWorking()) refuseCaller(`This is between the person and a manager. Use: ${SELF} tell --project ${project} "..."`);
+  if (values.questions !== undefined) refuseCaller("Only a manager asks questions in this chat.");
   const text = short(words.join(" "), 5000, "A message");
   const asked = mutate(project, (s) => {
     const manager = managerRef(s, id), holder = id === LEAD ? s : manager, asked = holder.question;
@@ -2331,7 +2337,7 @@ function promptOf(terminal) {
 commands.approval = ({ positionals: [terminal] }) => say(JSON.stringify(promptOf(terminal)));
 // Looks right before it presses. What stays: a prompt that changes in the milliseconds between, as hc can't press "only if".
 function settlePrompt(terminal, key, verdict) {
-  if (isJiyu() || isWorking()) refuse("Only the person allows or denies a command.");
+  if (isJiyu() || isWorking()) refuseCaller("Only the person allows or denies a command.");
   const prompt = promptOf(terminal);
   if (prompt?.key !== key) refuse("It asks something else now. Look again before you decide.");
   must("hc", ["keys", terminal, prompt[verdict]]);
@@ -3111,7 +3117,7 @@ function main([command, ...argv]) {
     enforceCaller(command, args, found, claimed);
     commands[command](args);
   } catch (e) {
-    if (e instanceof Refusal) logRefusal(command, args, found, claimed);
+    if (e instanceof CallerRefusal) logRefusal(command, args, found, claimed);
     throw e;
   }
 }
