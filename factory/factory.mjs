@@ -2032,10 +2032,10 @@ commands.raise = ({ values, positionals: words }) => {
     let content = question;
     if (values.questions !== undefined) {
       content = questionMessage(words, values, Infinity);
-      closeCards(projectMessages(s, id));
     } else if (words.length) {
       content = question.questions ? { ...question, introduction: words.join(" "), text: `${words.join(" ")}\n${questionLines(question.questions)}` } : { ...question, text: words.join(" ") };
     }
+    if (content.card) closeCards(projectMessages(s, id).filter((m) => m.card !== content.card));
     holder.question = { ...content, ...(question.issue ? { issue: question.issue } : {}), at: Date.now() };
     const existing = s.chat?.find((m) => m.card && m.card === content.card);
     if (existing) { Object.assign(existing, holder.question); delete existing.with; } else chatted(s, id, "manager", holder.question.text, holder.question.at, holder.question);
@@ -2622,7 +2622,7 @@ commands.ask = ({ values, positionals: words }) => {
     const id = chosenManager(s, values), question = { ...content, at: Date.now(), ...(issueId ? { issue: Number(issueId) } : {}), ...(jiyu ? { with: "jiyu" } : {}) };
     if (issueId && !s.handed?.some((x) => String(x.issue) === issueId)) refuse(`Issue ${issueId} isn't with ${project}. Use --issue <held issue>, or --task <linked task>.`);
     if ((id === LEAD ? s : managerRef(s, id)).question) refuse(`Your last question is still open, and a new one would replace it. Wait for the answer, or clear it with ${SELF} answer and ask both together.`);
-    if (content.card) closeCards(projectMessages(s, id));
+    if (content.card && !jiyu) closeCards(projectMessages(s, id));
     if (id === LEAD) s.question = question; else managerRef(s, id).question = question;
     if (!jiyu) chatted(s, id, "manager", text, question.at, question);
     return id;
@@ -2631,6 +2631,7 @@ commands.ask = ({ values, positionals: words }) => {
   const sent = jiyu && exec("hc", ["send", jiyu, `${project}'s ${who} asks:\n${text}\n\nSettle it: ${SELF} answer ${which} "..."\nOr pass it to the person: ${SELF} raise ${which} ["the question in your words"]`]).code === 0;
   if (jiyu && !sent) mutate(project, (s) => {
     const { question } = id === LEAD ? s : managerRef(s, id);
+    if (question.card) closeCards(projectMessages(s, id).filter((m) => m.card !== question.card));
     delete question.with;
     chatted(s, id, "manager", text, question.at, question);
   });
@@ -2641,8 +2642,9 @@ commands.answer = ({ values, positionals: words }) => {
   const project = currentProject(values.project), state = load(project), text = words.join(" "), id = chosenManager(state, values);
   mutate(project, (s) => {
     if (text) must("hc", ["send", managerRef(s, id).terminal, `${isJiyu() ? "From Jiyu: " : ""}${text}`]);
-    closeCards(projectMessages(s, id));
-    if (id === LEAD) s.question = null; else managerRef(s, id).question = null;
+    const holder = id === LEAD ? s : managerRef(s, id);
+    closeCards(holder.question?.with === "jiyu" ? [holder.question] : projectMessages(s, id));
+    holder.question = null;
   });
   say(text ? "Sent." : "Cleared.");
 };
