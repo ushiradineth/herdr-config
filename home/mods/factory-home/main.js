@@ -117,6 +117,11 @@ export default class FactoryHome extends View {
     this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text]);
     if (checking()) return;
     this.takeRequest(cx);
+    cx.timer.every(100, (cx) => {
+      this.takeRequest(cx);
+      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
+      if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
+    });
     cx.spawn(async (cx) => {
       try {
         const saved = JSON.parse(await readTextFile(DRAFTS) ?? "{}");
@@ -884,8 +889,9 @@ export default class FactoryHome extends View {
     if (this.isOn(x)) rows.push(h_flex().w_full().mt(6).gap(8).items_end().child(face())
       .child(h_flex().h(34).px(13).gap(4).items_center().rounded(17).border_1().border_color(t.border).text_size(16).text_color(t.muted)
         .children([0, 1, 2].map((i) => div().w(7).flex_none().frames([0, 1, 2, 3].map((n) => (n === i ? "•" : "·")), 260)))));
-    this.newest = rows.length - 1;
-    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(rows.map((row) => row.flex_none()));
+    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(rows.map((row, i) => i === rows.length - 1
+      ? div().id(`home-newest-${x.id}-${i}`).w_full().flex_none().on_size_change(() => { this.newest = i; }).child(row)
+      : row.flex_none()));
   }
 
   issueWork(t, x) {
@@ -1036,11 +1042,6 @@ export default class FactoryHome extends View {
 
   render(cx) {
     const t = theme();
-    if (!checking()) {
-      this.takeRequest(cx);
-      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
-      if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
-    }
     const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);
     const error = this.draftError || this.error || this.loadError;
