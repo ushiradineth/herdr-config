@@ -449,7 +449,9 @@ export default class FactoryHome extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("/bin/sh", ["-c", 'printf %s "$1" | "$2" home answer "$3" --answers -', "sh", JSON.stringify(c.answers), `${home()}/.local/bin/factory`, c.message.card], { timeout: 120000 });
+        // JSON is one line beginning with {, so it cannot be the heredoc's end mark.
+        const script = `exec "$1" home answer "$2" --answers - <<'FACTORY_HOME_ANSWERS'\n${JSON.stringify(c.answers)}\nFACTORY_HOME_ANSWERS`;
+        const r = await exec("/bin/sh", ["-c", script, "sh", `${home()}/.local/bin/factory`, c.message.card], { timeout: 120000 });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         // Until the reload returns, keep Send locked and the draft intact.
         c.sent = true;
