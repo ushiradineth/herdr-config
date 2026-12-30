@@ -67,6 +67,8 @@ const isPicture = (line) => PICTURE.test(line) && !line.match(PASTED);
 const picturesIn = (text) => (text ?? "").split("\n").flatMap((line) => (isPicture(line) ? [line] : (line.match(PASTED) ?? []).map(bare)));
 const wordsIn = (text) => { let n = 0; return text.split("\n").filter((line) => !isPicture(line)).join("\n").replace(PASTED, () => `[Image ${++n}]`).trim(); };
 const titleOf = (text) => wordsIn(text).split("\n").find((line) => line.trim()) ?? "Picture";
+const previewText = (m) => m.questions ? m.introduction || m.questions[0].question : m.text;
+const quoteText = (m) => [...plain(wordsIn(previewText(m)))].slice(0, 200).join("") || "Picture";
 // Herdr draws pictures only from its own folder, so each one shown has a small copy there, named after its path.
 // Arguments: the folder, then a name and a path for each. Prints "name width height"; copies no longer shown go.
 const PREVIEWS = "data/factory-home/pictures";
@@ -227,7 +229,10 @@ export default class FactoryHome extends View {
       const { text: written, tokens } = input.content(), text = [...tokens].sort((a, b) => b.range.start - a.range.start)
         .reduce((all, { range, token }) => `${all.slice(0, range.start).replace(/(\S)$/, "$1 ")}${inText(token.id)}${all.slice(range.end).replace(/^(\S)/, " $1")}`, written).trim();
       // What was typed while it was sent stays.
-      if (text) this.act(command(text), cx, (cx) => {
+      const target = this.replyTarget(key), args = command(text);
+      if (target) args.splice(args.indexOf("--"), 0, "--to", String(target.at));
+      if (text) this.act(args, cx, (cx) => {
+        if (target && this.replyTarget(key)?.at === target.at) this.setReplyTarget(key, null, cx);
         if (input.value() === written) {
           input.set_value(""); this.unsent.delete(key); delete this.drafts[key];
           cx.spawn(async (cx) => { await this.saveDrafts(); cx.notify(); });
@@ -254,6 +259,19 @@ export default class FactoryHome extends View {
     input.on("paste_other", (_e, cx) => this.paste(input, key, cx));
     if (this.drafts[key]) { input.set_value(this.drafts[key]); this.unsent.add(key); }
     return input;
+  }
+
+  replyTarget(key) {
+    return JSON.parse(this.drafts[`reply/${key}`] ?? "null");
+  }
+
+  setReplyTarget(key, message, cx) {
+    const saved = `reply/${key}`;
+    this.edited.add(saved);
+    if (message) this.drafts[saved] = JSON.stringify({ at: message.at, by: message.by, text: quoteText(message) });
+    else delete this.drafts[saved];
+    cx.spawn(async (cx) => { await this.saveDrafts(); cx.notify(); });
+    cx.notify();
   }
 
   // Keeps the clipboard's picture as a file only the person can read, and marks its place in the text.
@@ -560,7 +578,7 @@ export default class FactoryHome extends View {
   caller(t, x) {
     return this.line(t, `home-chat-${x.id}`, (_e, cx) => this.show(x.id, cx)).child(this.dot(t, t.accent)).child(this.mark(t, x.project))
       .child(div().flex_none().text_color(t.foreground).child(x.name))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(plain(wordsIn(x.asks ? x.manager.question.text : x.thread.at(-1).text))));
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(plain(wordsIn(previewText(x.asks ? x.manager.question : x.thread.at(-1))))));
   }
 
   // A command an agent waits to have allowed. Allow and Deny answer exactly what is shown, or nothing.
@@ -716,6 +734,7 @@ export default class FactoryHome extends View {
 
   navigate(target, cx) {
     if (!target.terminal) {
+      this.hoveredMessage = null;
       this.open = target.chat;
       this.toNewest(cx);
       cx.notify();
@@ -777,9 +796,17 @@ export default class FactoryHome extends View {
   }
 
   writing(t, input, key) {
-    return h_flex().w_full().flex_none().gap(8).items_end()
+    const target = this.replyTarget(key);
+    const row = h_flex().w_full().flex_none().gap(8).items_end()
       .child(Textarea.new(input).token(({ token, range, line_height }) => this.pill(t, token.id, `Image ${input.tokens().filter((x) => x.range.start <= range.start).length}`, line_height)).on_token_click(({ token }, cx) => this.enlarge(token.id, cx)).flex_1().min_w(0).min_h(32).px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
       .when(this.unsent.has(key), (el) => el.child(this.button(t, `home-send-${key}`, "Send", (cx) => input.send(cx), { primary: true, icon: "send" }).size(32)));
+    return v_flex().w_full().flex_none().gap(4)
+      .on_key_down((e, cx) => { if (e.key === "escape" && this.replyTarget(key)) { this.setReplyTarget(key, null, cx); cx.stop_propagation(); } })
+      .when(Boolean(target), (el) => el.child(h_flex().w_full().min_w(0).gap(6).items_center().text_size(11.5).text_color(t.dim)
+        .child(div().flex_1().min_w(0).truncate().child(target.text))
+        .child(h_flex().id(`home-reply-cancel-${key}`).size(22).flex_none().items_center().justify_center().cursor_pointer().accessibility_label("Cancel reply").tooltip("Cancel reply")
+          .on_click((_e, cx) => this.setReplyTarget(key, null, cx)).child("×"))))
+      .child(row);
   }
 
   // Jiyu's picture is `picture` in home.json, else a letter.
@@ -815,7 +842,7 @@ export default class FactoryHome extends View {
     });
     const face = () => (x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
     const middle = () => h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
-    const rows = [];
+    const rows = [], messageRows = new Map();
     all.forEach((m, i) => {
       if (m.event) {
         rows.push(middle().child(this.dot(t, { accepted: t.done, done: t.done, started: t.working, resumed: t.done }[m.event] ?? t.dim))
@@ -826,14 +853,24 @@ export default class FactoryHome extends View {
       const pause = (a, b) => b.at - a.at > 10 * 60000, late = i === 0 || pause(all[i - 1], m);
       if (late) rows.push(middle().text_size(11).text_color(t.dim).child(sentAt(m.at)));
       const mine = m.by === "person", first = late || side(all[i - 1]) !== m.by, last = side(all[i + 1]) !== m.by || pause(m, all[i + 1]);
+      messageRows.set(m.at, rows.length);
       const inline = Boolean(m.text.match(PASTED)), said = m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = m.text.split("\n").filter(isPicture);
       const bubble = v_flex().when(Boolean(m.questions), (el) => el.w_full()).max_w(680).min_w(0).gap(8).px(13).py(7).rounded(17).bg(mine ? t.selected : t.background).border_1().border_color(mine ? t.selected : t.border).text_size(12.8).text_color(t.foreground)
         .when(!first, (el) => (mine ? el.rounded_tr(5) : el.rounded_tl(5))).when(!last, (el) => (mine ? el.rounded_br(5) : el.rounded_bl(5)))
+        .when(Boolean(m.to), (el) => el.child(div().id(`home-quote-${x.id}-${m.at}`).w_full().min_w(0).truncate().text_size(11.5).text_color(t.dim)
+          .when(all.some((old) => !old.event && old.at === m.to.at), (el) => el.cursor_pointer().on_click((_e, cx) => {
+            this.thread.scroll_to_item(messageRows.get(m.to.at)); cx.notify();
+          })).child(m.to.text)))
         .when(Boolean(m.questions), (el) => el.child(this.questionCard(t, m)))
         .when(!m.questions && Boolean(said), (el) => el.child(inline ? this.withPictures(t, `${x.id}-${i}`, said) : TextView.markdown(`home-issue-${x.id}-${i}`, lines(said)).raw_html(false).selectable(true)))
         .children((m.questions ? [] : pictures).map((file, n) => this.picture(t, file, 640, 420, `home-picture-${x.id}-${i}-${n}`)));
-      rows.push(mine ? h_flex().w_full().mt(first ? 6 : 0).pl(64).justify_end().child(bubble)
-        : h_flex().w_full().mt(first ? 6 : 0).pr(40).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(h_flex().flex_1().min_w(0).child(bubble)));
+      const id = `home-message-${x.id}-${m.at}`, canReply = !m.questions && !x.summary && this.replies.has(x.id);
+      const action = div().w(36).flex_none().when(canReply && this.hoveredMessage === id, (el) => el.child(div().id(`${id}-reply`).text_size(11).text_color(t.dim).cursor_pointer()
+        .on_click((_e, cx) => { this.setReplyTarget(x.id, m, cx); this.replies.get(x.id).focus(); }).child("Reply")));
+      const content = h_flex().when(!mine, (el) => el.flex_1()).min_w(0).max_w(720).gap(4).items_center().children(mine ? [action, bubble] : [bubble, action]);
+      rows.push((mine ? h_flex().w_full().mt(first ? 6 : 0).pl(24).justify_end().child(content)
+        : h_flex().w_full().mt(first ? 6 : 0).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(content))
+        .id(id).on_hover((over, cx) => { this.hoveredMessage = over ? id : this.hoveredMessage === id ? null : this.hoveredMessage; cx.notify(); }));
     });
     if (!x.manager && x.id !== "jiyu") rows.push(...this.issueWork(t, x));
     if (this.isOn(x)) rows.push(h_flex().w_full().mt(6).gap(8).items_end().child(face())
