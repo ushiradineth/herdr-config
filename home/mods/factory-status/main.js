@@ -5,7 +5,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window } from "herdr";
-import { here, track, docs, closeDoc, showTerminal, showAgent, leave } from "./where.js";
+import { here, track, docs, closeDoc, showTerminal, leave } from "./where.js";
 import { prButton } from "./lib/remote.js";
 import { ACCENTS, withAccent } from "./lib/accent.js";
 
@@ -59,6 +59,8 @@ export default class FactoryStatus extends View {
         if (command === "files" || command === "changes") this.togglePanel(command);
         if (command === "terminal") this.openTerminal();
         if (command === "home") this.openHome();
+        if (command.startsWith("home/issue/")) this.openHome(Number(command.slice(11)));
+        if (command.startsWith("home/chat/")) this.openHome(command.slice(10));
         if (command === "factory") {
           if (find(layout(), "main-stack")?.active === "factory") showTerminal();
           else run("layout.select", { stack: "main-stack", child: "factory" });
@@ -74,26 +76,37 @@ export default class FactoryStatus extends View {
   }
 
   // Home opens Jiyu's chat, with the dashboard beside it. Starts Jiyu if needed.
-  openHome() {
+  openHome(id = "jiyu") {
     const jiyu = shared("factory.status")?.jiyu?.terminal;
-    if (jiyu && terminals().some((x) => x.address === jiyu && x.state === "live")) {
-      const pane = panes().find((p) => p.terminal === jiyu);
-      showAgent(jiyu);
-      // The dashboard comes back if someone closed it.
-      if (pane && !panes().some((p) => p.tab === pane.tab && p.mod === "factory-home")) {
-        run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
-        run("pane.focus", { terminal: jiyu });
-      }
-      if (pane) setShared("factory.home.chat", { tab: pane.tab });
-      return;
-    }
-    setShared("factory.home.chat", null);
+    if (this.showHome(jiyu, id)) return;
     if (this.startingJiyu) return;
     this.startingJiyu = true;
-    exec(`${home()}/.local/bin/factory`, ["jiyu"], { timeout: 120000 })
-      .then((r) => { if (r.code !== 0) throw new Error(r.stderr || r.stdout); showTerminal(); })
+    exec(`${home()}/.local/bin/factory`, ["jiyu", "--background"], { timeout: 120000 })
+      .then(async (r) => {
+        if (r.code !== 0) throw new Error(r.stderr || r.stdout);
+        const started = JSON.parse(await readTextFile(`${home()}/.local/state/factory/jiyu.json`));
+        if (!this.showHome(started?.terminal, id)) throw new Error("Jiyu's Home pane is unavailable.");
+      })
       .catch((e) => notify({ title: "Couldn't start Jiyu", body: String(e?.message ?? e).trim().slice(0, 200), level: "warning" }))
       .finally(() => { this.startingJiyu = false; });
+  }
+
+  showHome(jiyu, id) {
+    const pane = jiyu && panes().find((p) => p.terminal === jiyu);
+    if (!pane || !terminals().some((x) => x.address === jiyu && x.state === "live")) return false;
+    const space = spaces().find((s) => s.tabs.some((x) => x.id === pane.tab));
+    if (space && !space.active) run("space.select", { id: space.id });
+    run("tab.select", { id: pane.tab });
+    showTerminal();
+    if (!panes().some((p) => p.tab === pane.tab && p.mod === "factory-home")) {
+      run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
+    }
+    const dashboard = panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
+    // Focus carries an existing zoom to this pane. Read again before toggling.
+    run("pane.focus", { pane: dashboard.pane });
+    if (!panes().find((p) => p.pane === dashboard.pane)?.zoomed) run("pane.zoom", { pane: dashboard.pane });
+    setShared("factory.home.chat", { tab: pane.tab, id });
+    return true;
   }
 
   // Shows a side panel, or hides it when it is the one on show.
@@ -156,11 +169,11 @@ export default class FactoryStatus extends View {
           if (m.terminal) { models[m.terminal] = roles.manager?.model; waits.push(m.terminal); }
           if (!m.question || m.question.with === "jiyu") continue; // Jiyu's to settle first
           waits.push(null);
-          questions.push({ key: m.id ? `${p.project}/${m.id}` : p.project, who: m.id ? `${p.project}'s ${m.title}` : p.project, ...m.question });
+          questions.push({ key: m.id ? `${p.project}/${m.id}` : p.project, who: m.id ? `${p.project}'s ${m.title}` : p.project, ...m.question, target: `chat/${p.project}/${m.id ?? "manager"}` });
         }
         for (const m of [{ id: "manager", ...p.manager, question: p.question }, ...(p.managers ?? [])]) {
           const last = p.chat?.findLast((x) => x.manager === m.id), title = m.title ?? "Manager", of = `${p.project[0].toUpperCase()}${p.project.slice(1)}'s `;
-          if (last?.by === "manager" && last.at !== m.question?.at) questions.push({ key: `chat/${p.project}/${m.id}`, title: `${title.toLowerCase().includes(p.project.toLowerCase()) ? "" : of}${title} wrote to you`, text: last.text, at: last.at });
+          if (last?.by === "manager" && last.at !== m.question?.at) questions.push({ key: `chat/${p.project}/${m.id}`, title: `${title.toLowerCase().includes(p.project.toLowerCase()) ? "" : of}${title} wrote to you`, text: last.text, at: last.at, target: `chat/${p.project}/${m.id}` });
         }
         for (const x of p.tasks) {
           if (x.terminal) models[x.terminal] = x.model ?? x.role;
@@ -172,7 +185,7 @@ export default class FactoryStatus extends View {
       const page = await readTextFile(`${home()}/.local/state/factory/home.json`).then(JSON.parse, () => null);
       for (const x of page?.issues.map((x) => ({ ...x, name: x.title ?? x.text.replace(/`\/[^`\n]+\.(?:png|jpe?g|gif|webp)`|\/\S+\/factory\/images\/\d+\.png/gi, "[Image]").split("\n").find((line) => line.trim() && !/^\/.+\.(png|jpe?g|gif|webp)$/i.test(line)) ?? "Picture" })) ?? []) {
         const last = x.thread.findLast((m) => m.by === "jiyu" && !m.event);
-        if (last && !x.hold && (x.status === "review" || x.needs)) questions.push({ key: `issue/${x.id}`, title: x.status === "review" ? "Jiyu needs your call" : "Jiyu needs you", text: x.name, at: last.at });
+        if (last && !x.hold && (x.status === "review" || x.needs)) questions.push({ key: `issue/${x.id}`, title: x.status === "review" ? "Jiyu needs your call" : "Jiyu needs you", text: x.name, at: last.at, target: `issue/${x.id}` });
       }
       const jiyu = await readTextFile(`${home()}/.local/state/factory/jiyu.json`).then(JSON.parse, () => null);
       const next = { models, waits, logos, sectors, sector, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
@@ -188,7 +201,7 @@ export default class FactoryStatus extends View {
       for (const q of questions) {
         if (asked[q.key] === q.at) continue;
         setShared("factory.asked", { ...shared("factory.asked"), [q.key]: q.at });
-        notify({ title: plain(q.title ?? `${q.who} has a question`), body: plain(q.text).slice(0, 200), level: "warning", action: { name: "factory-status.home" } });
+        notify({ title: plain(q.title ?? `${q.who} has a question`), body: plain(q.text).slice(0, 200), level: "warning", action: { name: `factory-status.home/${q.target}` } });
       }
       cx.notify();
     });

@@ -1238,7 +1238,7 @@ commands.jiyu = ({ values, positionals: [word] }) => {
   if (word === "deliver") return deliver(values.now);
   const jiyu = loadJiyu() ?? { terminal: null, space: null, session: randomUUID() };
   if (jiyu.terminal && liveTerminals().has(jiyu.terminal)) {
-    if (!values.background) must("herdr-app", ["do", "pane.focus", "--terminal", jiyu.terminal]);
+    if (!values.background) must("herdr-app", ["do", "factory-status.home"]);
     return say(`Jiyu is already running in ${jiyu.terminal}.`);
   }
   saveJiyu(jiyu);
@@ -1250,13 +1250,9 @@ commands.jiyu = ({ values, positionals: [word] }) => {
   const outcome = settle(made.terminal, fs.realpathSync(JIYU_DIR));
   const panes = furnish(made, jiyu.space, "factory-home");
   if (panes) must("herdr-app", ["do", "pane.rename", JSON.stringify({ pane: panes.beside, name: "Home" })]);
-  if (!values.background) must("herdr-app", ["do", "pane.focus", "--terminal", made.terminal]);
   // The conversation gets the wider half. Herdr only resizes panes on screen, so this may fail.
   if (panes) exec("herdr-app", ["do", "pane.resize", JSON.stringify({ direction: "right", pane: panes.pane, px: 150 })]);
-  if (panes) {
-    const zoom = ["do", "pane.zoom", JSON.stringify({ pane: panes.beside })];
-    if (values.background) exec("herdr-app", zoom); else must("herdr-app", zoom);
-  }
+  if (!values.background) must("herdr-app", ["do", "factory-status.home"]);
   say(`Jiyu ${outcome} in ${made.terminal}.`);
 };
 function runJiyu() {

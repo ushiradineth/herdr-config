@@ -38,6 +38,7 @@ export default class FactoryPalette extends View {
     const at = shared("factory.here") ?? {}, root = layout(), panel = find(root, "panel"), shown = panel && !panel.hidden ? find(root, "panel-body")?.active : null;
     const own = (id, label, icon, words, action) => ({ id, label, icon, words, key: this.key(action), run: () => run(action) });
     const actions = [
+      own("home", "Home", "mods/factory-sidebar/house.svg", "chat jiyu dashboard", "factory-status.home"),
       ...(at.folder ? [{ ...own("terminal", "Open terminal", I("terminal"), "new shell here folder workspace", "factory-status.terminal"), note: at.folder.split("/").pop() }] : []),
       own("files", shown === "files" ? "Hide files" : "Show files", "mods/files/file.svg", "toggle pane panel", "factory-status.files"),
       ...(at.repo ? [own("changes", shown === "changes" ? "Hide changes" : "Show changes", I("git-compare"), "toggle pane panel git diff", "factory-status.changes")] : []),
@@ -46,6 +47,7 @@ export default class FactoryPalette extends View {
     ];
     const projects = spaces().map((s) => ({ id: `project-${s.id}`, project: true, label: s.name, icon: I("folder"), words: "go to project", status: s.status, note: s.active ? "current" : s.machine ?? null,
       run: () => {
+        if (s.id === shared("factory.status")?.jiyu?.space) return run("factory-status.home");
         run("space.select", { id: s.id });
         if (find(layout(), "main-stack")) run("layout.select", { stack: "main-stack", child: "work" });
       } }));

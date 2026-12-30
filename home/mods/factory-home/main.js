@@ -729,8 +729,12 @@ export default class FactoryHome extends View {
           .when(Boolean(problem), (el) => el.child(this.dot(t, t.blocked)))
           .child(this.button(t, "home-chat-terminal", jiyu ? "Open Jiyu's terminal" : "Open its terminal", () => {
             if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
-            if (jiyu && this.pane()?.zoomed) run("pane.zoom", { pane: this.pane().pane });
-            if (terminal) showAgent(terminal);
+            if (terminal) showAgent(terminal, { terminal: true });
+            if (jiyu) {
+              const pane = panes().find((p) => p.terminal === terminal);
+              const zoomed = pane && panes().find((p) => p.tab === pane.tab && p.zoomed);
+              if (zoomed) run("pane.zoom", { pane: zoomed.pane });
+            }
           }, { icon: "terminal" })))
         .when(!jiyu, (el) => el.child(this.closer(t))))
       .child(this.conversation(t, x).flex_1())
@@ -797,7 +801,7 @@ export default class FactoryHome extends View {
     const t = theme();
     if (!checking()) {
       const request = shared("factory.home.chat");
-      if (request && request.tab === this.pane()?.tab) this.show("jiyu", cx);
+      if (request && request.tab === this.pane()?.tab) this.show(request.id ?? "jiyu", cx);
       const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     }
