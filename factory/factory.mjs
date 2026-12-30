@@ -165,8 +165,7 @@ function closeIssueCards(id) {
 }
 function answerCard(card, file) {
   if (isWorking() || isJiyu()) refuse("Only the person answers a card.");
-  let found;
-  try { found = processCaller(); } catch { refuse("Only the person answers a card. Caller lookup failed; nothing changed."); }
+  const found = processCaller();
   if (found.name !== "person") refuse("Only the person answers a card. Use Home or a terminal without an agent.");
   if (!card) refuse("Pass a card id.");
   if (!file) refuse("Pass --answers <file|->.");
@@ -1994,8 +1993,18 @@ const identityAt = (terminal, live) => {
 };
 
 // factory's own delivery process runs none of the commands checked here, so it has no outcome of its own.
+let detectedCaller;
 function processCaller() {
-  const until = Date.now() + 300;
+  if (detectedCaller) return detectedCaller;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const found = lookupCaller(Date.now() + 3000);
+      if (found.name !== "unknown") return detectedCaller = found;
+    } catch {}
+  }
+  return detectedCaller = { name: "unknown" };
+}
+function lookupCaller(until) {
   const read = (cmd, args) => {
     const remaining = until - Date.now();
     if (remaining <= 0) throw new Error("caller lookup timed out");
@@ -2012,18 +2021,13 @@ function processCaller() {
   if (isApp(process.ppid) && rows.get(process.ppid).parent === 1) return { name: "person" };
   const chain = new Set();
   for (let pid = process.pid; rows.has(pid) && !chain.has(pid); pid = rows.get(pid).parent) chain.add(pid);
+  // Ordinary terminal apps do not need Herdr to be running.
+  if (![...chain].some(isApp) && [...chain].some((pid) => /(?:^|\/)(?:[^/]+\.app\/Contents\/MacOS\/[^/]+|Terminal|iTerm2?|kitty|alacritty|wezterm-gui|ghostty)$/i.test(rows.get(pid).command))) return { name: "person" };
   const get = (terminal) => JSON.parse(read("hc", ["get", "--json", terminal]));
-  const claimed = process.env.HC_TERMINAL_ID;
-  let own;
-  if (claimed) {
-    try { own = get(claimed); } catch {}
-    if (own?.pid && chain.has(own.pid)) return identityAt(claimed, new Map([[claimed, own]]));
-  }
   // machine/t7 is on another machine: its pid means nothing here.
   const live = new Map(JSON.parse(read("hc", ["ls", "--json"])).terminals.filter((t) => !t.address.includes("/")).map((t) => [t.address, t]));
   for (const [terminal, brief] of live) {
-    const t = terminal === claimed && own ? { ...brief, ...own } : brief.pid ? brief : { ...brief, ...get(terminal) };
-    live.set(terminal, t);
+    live.set(terminal, brief.pid ? brief : { ...brief, ...get(terminal) });
   }
   // Walk nearest first: an app ancestor never overrides a terminal in the chain.
   for (const pid of chain) {
@@ -2034,25 +2038,25 @@ function processCaller() {
   return { name: "unknown" };
 }
 
-function logCaller(command, args) {
-  const subcommand = command === "home" ? args.positionals[0] : null;
-  if (command === "home" ? ![...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer"].includes(subcommand)
-    : !["chat", "allow", "deny", "answer", "tell", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) && args.values.sector === undefined) return;
+function checksCaller(command, args) {
+  if (command === "home") return [...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer"].includes(args.positionals[0]);
+  return ["chat", "allow", "deny", "answer", "tell", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
+}
+function enforceCaller(command, args, found, claimed) {
+  if (found.name === "unknown") refuse("Can't tell who is calling. Run it from its own terminal.");
+  if (found.name !== "person" && ["tell", "raise", "take", "report", "ask", "answer", "verdict"].includes(command) && claimed.name !== found.name) refuse("An agent must call from its own terminal. Nothing changed.");
+  // Existing command helpers keep their form; only checked commands use the detected terminal.
+  if (found.terminal && found.name !== "person") process.env.HC_TERMINAL_ID = found.terminal;
+  else delete process.env.HC_TERMINAL_ID;
+  if (args.values.sector !== undefined && isWorking()) refuse("Only the person and Jiyu choose a sector.");
+}
+function logRefusal(command, args, found, claimed) {
   try {
-    let found;
-    try { found = processCaller(); } catch { found = { name: "unknown" }; }
-    const terminal = process.env.HC_TERMINAL_ID;
-    const claimed = terminal ? found.terminal === terminal ? found : identityAt(terminal, new Map()) : { name: "person" };
-    if (found.name !== "unknown" && found.name === claimed.name) return;
-    const registered = found.name === "jiyu" || Boolean(found.project);
-    const wouldRefuse = command === "home" && subcommand === "answer" ? found.name !== "person" : registered && (["allow", "deny"].includes(command)
-      || ((command === "home" || command === "sector" || args.values.sector !== undefined) && found.name !== "jiyu")
-      || (command === "chat" && !(found.project === currentProject(args.values.project) && caller(load(found.project), found.terminal))));
     const dir = `${STATE}-callers`, file = path.join(dir, "log.jsonl");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.chmodSync(dir, 0o700);
-    fs.appendFileSync(file, JSON.stringify({ time: new Date().toISOString(), command, subcommand,
-      claimed: claimed.name, found: found.name, wouldRefuse }) + "\n", { mode: 0o600 });
+    fs.appendFileSync(file, JSON.stringify({ time: new Date().toISOString(), command, subcommand: command === "home" ? args.positionals[0] : null,
+      claimed: claimed.name, found: found.name }) + "\n", { mode: 0o600 });
     fs.chmodSync(file, 0o600);
     const lines = fs.readFileSync(file, "utf8").trimEnd().split("\n");
     if (lines.length > 1000) fs.writeFileSync(file, lines.slice(-1000).join("\n") + "\n");
@@ -2326,7 +2330,6 @@ function promptOf(terminal) {
 }
 commands.approval = ({ positionals: [terminal] }) => say(JSON.stringify(promptOf(terminal)));
 // Looks right before it presses. What stays: a prompt that changes in the milliseconds between, as hc can't press "only if".
-// And whoever clears HC_TERMINAL_ID passes for the person, here and in `chat`: one Mac user runs all of them.
 function settlePrompt(terminal, key, verdict) {
   if (isJiyu() || isWorking()) refuse("Only the person allows or denies a command.");
   const prompt = promptOf(terminal);
@@ -3101,8 +3104,16 @@ function main([command, ...argv]) {
     catch (e) { if (!(e instanceof Refusal) && e.code !== "ENOENT") throw e; }
     if (interrupted.includes(project)) refuse(`An interrupted repository switch needs: factory uploads --from <folder> --project ${project} --no-open`);
   }
-  logCaller(command, args);
-  commands[command](args);
+  if (!checksCaller(command, args)) return commands[command](args);
+  const found = processCaller(), terminal = process.env.HC_TERMINAL_ID;
+  const claimed = terminal ? found.terminal === terminal ? found : identityAt(terminal, new Map()) : { name: "person" };
+  try {
+    enforceCaller(command, args, found, claimed);
+    commands[command](args);
+  } catch (e) {
+    if (e instanceof Refusal) logRefusal(command, args, found, claimed);
+    throw e;
+  }
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
