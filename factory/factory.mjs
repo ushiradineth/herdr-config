@@ -121,8 +121,7 @@ function replyQuote(text) {
     .replace(/^\/.+\.(?:png|jpe?g|gif|webp)$/gmi, "[Image]")
     .replace(/(`+)([\s\S]*?)\1/g, (_all, _ticks, words) => `\0${code.push(words) - 1}\0`)
     .replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/^\s*(?:>|[-+*]|\d+[.)])\s+/gm, "")
-    .replace(/!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])/g, "$1")
-    .replace(/<[^>]*>/g, "");
+    .replace(/!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])/g, "$1");
   let before;
   do { before = text; text = text.replace(/(?<![\w/\\])(\*\*|__|\*|_|~~)(?=\S)(.+?\S|\S)\1(?![\w/\\])/g, "$2"); } while (text !== before);
   text = text.replace(/\0(\d+)\0/g, (_all, n) => code[n]).replace(/[\s\x00-\x1f\x7f]+/g, " ").trim();
