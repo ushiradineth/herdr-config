@@ -4,10 +4,11 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window } from "herdr";
+import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window, machines } from "herdr";
 import { here, track, docs, closeDoc, showTerminal, leave } from "./where.js";
 import { prButton } from "./lib/remote.js";
 import { ACCENTS, withAccent } from "./lib/accent.js";
+import { chosen, elsewhere, leftAt, noted, restore, shownTab, stillThere } from "./history.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 
@@ -43,6 +44,7 @@ function find(node, id) {
 export default class FactoryStatus extends View {
   init(_props, cx) {
     if (checking()) return;
+    this.history = [];
     this.sync(cx);
     cx.timer.every(100, (cx) => this.sync(cx));
     this.loadFactory(cx);
@@ -66,7 +68,7 @@ export default class FactoryStatus extends View {
             if (shows === "viewer") closeDoc();
             else if (shows !== "work") showTerminal();
             else if (focused()?.shown) leave();
-            else run("tab.close");
+            else this.closeTab();
           }
           if (command === "files" || command === "changes") this.togglePanel(command);
           if (command === "terminal") this.openTerminal();
@@ -92,15 +94,20 @@ export default class FactoryStatus extends View {
   }
 
   // Home shows the chat or issue named, else what was open there last. Starts Jiyu if needed.
-  openHome(id = null) {
+  // `left` is where a close left the person: Home then comes only if they stay there during the start.
+  openHome(id = null, left = null) {
     const jiyu = shared("factory.status")?.jiyu?.terminal;
     if (this.showHome(jiyu, id)) return;
+    this.wanted = { id, left }; // the latest asking counts
     if (this.startingJiyu) return;
     this.startingJiyu = true;
     exec(`${home()}/.local/bin/factory`, ["jiyu", "--background"], { timeout: 120000 })
       .then(async (r) => {
         if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         const started = JSON.parse(await readTextFile(`${home()}/.local/state/factory/jiyu.json`));
+        const { id, left } = this.wanted;
+        const onJiyu = () => shownTab() === panes().find((p) => p.terminal === started?.terminal)?.tab;
+        if (left && (left.gone || elsewhere(left)) && !onJiyu()) return;
         if (!this.showHome(started?.terminal, id)) throw new Error("Jiyu's Home pane is unavailable.");
       })
       .catch((e) => notify({ title: "Couldn't start Jiyu", body: String(e?.message ?? e).trim().slice(0, 200), level: "warning" }))
@@ -121,6 +128,48 @@ export default class FactoryStatus extends View {
     if (dashboard) run("pane.focus", { pane: dashboard.pane });
     setShared("factory.home.chat", { tab: pane.tab, id });
     return true;
+  }
+
+  // Keeps the history of what is on show. Once the tab on show is gone, however it was closed, goes
+  // back and returns true, unless the person has already picked something else.
+  follow() {
+    const last = this.history.at(-1);
+    if (last && !stillThere([last]).length && !chosen(last)) {
+      this.goBack();
+      return true;
+    }
+    this.history = noted(this.history);
+    const left = this.wanted?.left;
+    if (left && elsewhere(left)) left.gone = true;
+    return false;
+  }
+
+  // The newest of what was on show that is still there, else Home. `closing` is a tab about to go.
+  goBack(closing) {
+    this.history = stillThere(this.history, closing);
+    const to = this.history.at(-1);
+    if (!to) return this.openHome(null, leftAt());
+    restore(to);
+    // This change of tab is ours: the center must not answer it as the person's.
+    this.tab = to.tab;
+    this.page = this.shows = null;
+  }
+
+  // Cmd-W on a terminal. What comes next is selected before the tab goes, so Herdr's neighbor never shows.
+  closeTab() {
+    if (this.follow()) return;
+    const tab = shownTab(), space = spaces().find((s) => s.active);
+    // A space's last tab: Herdr asks first. A machine that is away: Herdr says why it can't. Both
+    // leave the tab on show, and follow() goes back if it does go.
+    const stays = !tab || space.tabs.length === 1 || (space.machine && machines().find((m) => m.name === space.machine)?.layout !== "ready");
+    if (stays) return run("tab.close");
+    if (stillThere(this.history, tab).length) this.goBack(tab);
+    else {
+      const jiyu = shared("factory.status")?.jiyu?.terminal;
+      if (panes().find((p) => p.terminal === jiyu)?.tab === tab || !this.showHome(jiyu, null)) return run("tab.close");
+      this.history = [];
+    }
+    run("tab.close", { id: tab });
   }
 
   // Shows a side panel, or hides it when it is the one on show.
@@ -303,6 +352,8 @@ export default class FactoryStatus extends View {
 
   sync(cx) {
     this.syncAccent(cx);
+    // What Herdr shows in a closed tab's place is not looked at: the next round reads what we chose.
+    if (this.follow()) return;
     track();
     const space = spaces().find((s) => s.active);
     const root = layout();
