@@ -807,11 +807,11 @@ function codexLog(dir, since) {
 }
 // The cut-off that stopped the agent in this slot, or null. Nothing is one without its record and a clear
 // log, or while hc says it works.
-function cutOff(project, task, slot, live = liveTerminals()) {
+function cutOff(project, task, slot, live = liveTerminals(), directory) {
   const on = task.sessions?.[slot];
   if (!on || on.cli === "opencode" || (task[slot] && task[slot] !== on.terminal) || wordOf(live.get(task[slot])) === "working") return null;
   try {
-    const dir = fs.realpathSync(worktree(project, task.id));
+    const dir = fs.realpathSync(directory ?? worktree(project, task.id));
     const file = on.cli === "claude" ? path.join(sessionDir(dir), `${on.id}.jsonl`) : codexLog(dir, on.at);
     const cut = file && (on.cli === "claude" ? claudeCut : codexCut)(linesFromEnd(file));
     if (!cut || cut.at <= on.told) return null; // told to continue since
@@ -1661,13 +1661,14 @@ function deliver(now) {
   if (pid && exec("ps", ["-ww", "-o", "command=", "-p", String(pid)]).out.includes("jiyu deliver")) return;
   fs.writeFileSync(lock, String(process.pid));
   try {
-    while (carry()) sleep(3000);
+    const clocks = new Map();
+    while (carry(clocks)) sleep(3000);
   } finally { fs.rmSync(lock, { force: true }); }
   if (carry()) runDelivery(); // came in while this one was leaving
 }
-// Tries what waits, once. True while some of it is for an agent that runs.
-function carry() {
-  let waits = false;
+// Tries what waits, once. Questions keep it alive even when no agent runs.
+function carry(clocks = new Map()) {
+  let waits = passQuestions(clocks);
   const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
   for (const { project, id, terminal } of boxes) {
     if (!live.has(terminal) && !fs.existsSync(sentFile(project, id))) continue; // not running: a later command looks again
@@ -1685,6 +1686,48 @@ function carry() {
     }
   }
   return waits;
+}
+
+const QUESTION_WAIT = 30 * MINUTE;
+const jiyuQuestions = () => projects().flatMap((project) => {
+  const state = load(project);
+  return managersOf(state).flatMap((manager) => {
+    const question = (manager.id === LEAD ? state : manager).question;
+    return question?.with === "jiyu" ? [{ project, id: manager.id, question }] : [];
+  });
+});
+
+// Only this delivery process owns these clocks. Sleeping gaps and restarts never bring a raise nearer.
+export function passQuestions(clocks, now = Date.now()) {
+  const questions = jiyuQuestions(), present = new Set(), home = loadHome();
+  const jiyu = questions.length && loadJiyu();
+  const held = jiyu && cutOff(null, {
+    terminal: jiyu.terminal,
+    sessions: { terminal: { cli: "claude", id: jiyu.session, terminal: jiyu.terminal } },
+  }, "terminal", liveTerminals(), JIYU_DIR);
+  for (const { project, id, question } of questions) {
+    const key = JSON.stringify([project, id, question.at]);
+    present.add(key);
+    const clock = clocks.get(key) ?? { elapsed: 0, last: now };
+    const gap = now - clock.last;
+    clock.last = now;
+    const paused = held || home.issues.some((issue) => issue.id === question.issue && issue.hold);
+    if (!paused && gap > 0 && gap <= MINUTE) clock.elapsed += gap;
+    clocks.set(key, clock);
+    if (paused || clock.elapsed < QUESTION_WAIT) continue;
+    const notice = withLock(project, () => {
+      const state = load(project), holder = id === LEAD ? state : state.managers?.find((m) => m.id === id);
+      if (holder?.question?.with !== "jiyu" || holder.question.at !== question.at) return null;
+      if (loadHome().issues.some((issue) => issue.id === question.issue && issue.hold)) return null;
+      return updateState(project, (s) => {
+        raiseQuestion(s, id);
+        return `${project}'s ${titleOf(managerRef(s, id))}'s question waited 30 minutes and is with the person now: "${question.text.split("\n")[0]}"`;
+      });
+    });
+    if (notice) { clocks.delete(key); tellJiyu(notice); }
+  }
+  for (const key of clocks.keys()) if (!present.has(key)) clocks.delete(key);
+  return jiyuQuestions().length > 0;
 }
 
 // ---- mail: what is for a manager is stored in its project first, then typed into its terminal
@@ -1785,8 +1828,9 @@ function post(project, id, make) {
   const text = delivered ? `Sent to ${who}.` : up ? `Stored; ${who} gets it when it can.` : `Stored; ${who} isn't running and gets it once opened: ${SELF} open ${project}`;
   return { delivered, text: `${text}${state.status === "finished" ? " The project is finished." : ""}` };
 }
-// Whether a delivery could get any mail through: some of it is for a manager that runs.
+// Questions need a clock even when no agent can take mail.
 function deliverable() {
+  if (jiyuQuestions().length) return true;
   const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
   return boxes.some((box) => live.has(box.terminal));
 }
@@ -2474,6 +2518,16 @@ commands.overview = () => {
   }
 };
 
+function raiseQuestion(s, id, content) {
+  const holder = id === LEAD ? s : managerRef(s, id);
+  const { with: _, ...question } = holder.question;
+  content ??= question;
+  if (content.card) closeCards(projectMessages(s, id).filter((m) => m.card !== content.card));
+  holder.question = { ...content, ...(question.issue ? { issue: question.issue } : {}), at: Date.now() };
+  const existing = s.chat?.find((m) => m.card && m.card === content.card);
+  if (existing) { Object.assign(existing, holder.question); delete existing.with; } else chatted(s, id, "manager", holder.question.text, holder.question.at, holder.question);
+}
+
 // Passes a question Jiyu can't settle on to the person, in Jiyu's words if given.
 commands.raise = ({ values, positionals: words }) => {
   if (!values.project) refuse("Pass --project.");
@@ -2487,10 +2541,7 @@ commands.raise = ({ values, positionals: words }) => {
     } else if (words.length) {
       content = question.questions ? { ...question, introduction: words.join(" "), text: `${words.join(" ")}\n${questionLines(question.questions)}` } : { ...question, text: words.join(" ") };
     }
-    if (content.card) closeCards(projectMessages(s, id).filter((m) => m.card !== content.card));
-    holder.question = { ...content, ...(question.issue ? { issue: question.issue } : {}), at: Date.now() };
-    const existing = s.chat?.find((m) => m.card && m.card === content.card);
-    if (existing) { Object.assign(existing, holder.question); delete existing.with; } else chatted(s, id, "manager", holder.question.text, holder.question.at, holder.question);
+    raiseQuestion(s, id, content);
   });
   say("On the board for the person. Their answer goes straight to the manager.");
 };
@@ -3097,6 +3148,7 @@ commands.ask = ({ values, positionals: words }) => {
     delete question.with;
     chatted(s, id, "manager", text, question.at, question);
   });
+  if (sent) runDelivery();
   say(`${sent ? "Jiyu has it. Jiyu answers for the person where they have already decided, and passes the rest on to them." : "Shown on the board."} End your turn now; the answer arrives as your next message.`);
 };
 
