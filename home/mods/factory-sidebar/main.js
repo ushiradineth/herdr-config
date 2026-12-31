@@ -325,6 +325,32 @@ export default class FactorySidebar extends View {
       .child([...space.name][0]?.toUpperCase() ?? "?");
   }
 
+  // The pane of a project's lead manager, when its tab has no board. The manager's terminal
+  // was started as `factory manager <project>`; a hired manager's also has an id.
+  boardless(space) {
+    if (space.machine) return null;
+    const all = panes(), tabs = new Set((space.tabs ?? []).map((x) => x.id));
+    for (const { address, state, argv = [] } of terminals()) {
+      const [program, command, project] = argv.slice(-3);
+      if (state !== "live" || command !== "manager" || !program.endsWith("/.local/bin/factory")) continue;
+      const pane = all.find((p) => p.terminal === address && tabs.has(p.tab));
+      if (pane) return all.some((p) => p.tab === pane.tab && p.mod === "factory-board") ? null : { pane, project };
+    }
+    return null;
+  }
+
+  openBoard(space, { pane, project }) {
+    // panes() shows the new board only later, so a second click would open another.
+    if (this.opening?.pane === pane.pane && Date.now() - this.opening.at < 1000) return;
+    this.opening = { pane: pane.pane, at: Date.now() };
+    run("space.select", { id: space.id });
+    run("tab.select", { id: pane.tab });
+    showWork();
+    const zoomed = panes().find((p) => p.tab === pane.tab && p.zoomed);
+    if (zoomed) run("pane.zoom", { pane: zoomed.pane });
+    run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-board", props: { project } });
+  }
+
   projects(t, compact) {
     const list = this.listed();
     if (compact) {
@@ -358,6 +384,8 @@ export default class FactorySidebar extends View {
       const rows = this.inside(t, space), folded = this.folded.has(space.id);
       const hovered = this.hovered === space.id;
       const branch = space.branch && space.branch !== "main" && space.branch !== "master" ? space.branch : null;
+      const closed = this.boardless(space);
+      const dot = Boolean(space.status) && (folded || !rows.length) && !(hovered && rows.length), chevron = hovered && rows.length > 0;
       const head = h_flex()
         .id(`ws-${space.id}`)
         .relative()
@@ -413,10 +441,13 @@ export default class FactorySidebar extends View {
         .when(Boolean(branch), (el) => el.child(h_flex().flex_none().gap(3).items_center()
           .child(svg(I("branch")).size(10).flex_none().text_color(t.dim))
           .child(div().font_family("Geist Mono").text_size(10).text_color(t.dim).max_w(88).truncate().child(branch))))
-        .when(Boolean(space.status) && (folded || !rows.length) && !(hovered && rows.length), (el) => el.child(end().child(space.status === "working"
+        .when(Boolean(closed), (el) => el.child(this.action(t, `board-${space.id}`, this.m("board"), "Open the board", () => this.openBoard(space, closed), 12)))
+        .when(dot, (el) => el.child(end().child(space.status === "working"
           ? div().size(5).rounded_full().flex_none().bg(t.working).loop("opacity", { from: 0.35, to: 1, period: 1300 })
           : div().size(5).rounded_full().flex_none().bg(t[space.status] ?? t.dim))))
-        .when(hovered && rows.length > 0, (el) => el.child(this.action(t, `fold-${space.id}`, I(folded ? "chevron-right" : "chevron-down"), folded ? "Show what runs here" : "Hide what runs here", (cx) => this.fold(space.id, cx))));
+        // The last place stays taken, so the board button doesn't move when the pointer arrives.
+        .when(Boolean(closed) && !dot && !chevron, (el) => el.child(end()))
+        .when(chevron, (el) => el.child(this.action(t, `fold-${space.id}`, I(folded ? "chevron-right" : "chevron-down"), folded ? "Show what runs here" : "Hide what runs here", (cx) => this.fold(space.id, cx))));
       return folded ? [head] : [head, ...rows];
     };
     const groups = this.sectors().map(([id, name]) => ({ id, name, own: list.filter((s) => this.sectorOf(s) === id) }));
