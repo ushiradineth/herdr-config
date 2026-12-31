@@ -80,7 +80,7 @@ reply becomes one card on Home. Example file:
 Approvals each get their own question with `approval: true`, naming the action and target. The program
 supplies yes and no without a suggestion; never answer a card yourself.
 
-A typed message leaves your question card open; if it settles it, use `factory withdraw [issue]` for your latest open card in your chat or that issue. Only an answer in the card is a yes to its approval.
+A typed message leaves your question card open; if it settles it, use `factory withdraw <card>` with that card's id or a unique prefix of at least 8 characters. Only an answer in the card is a yes to its approval.
 
 ## Reports and lessons
 

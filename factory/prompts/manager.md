@@ -147,7 +147,7 @@ Each approval is its own question with `approval: true`, naming the action and t
 supplies yes and no, with no suggestion. Keep other tasks moving first. Decide the rest and record
 lasting decisions in the README through a task. Clear a settled question with `factory answer`.
 
-A typed message leaves your question card open; if it settles it, use `factory withdraw` for your latest open card. Only an answer in the card is a yes to its approval.
+A typed message leaves your question card open; if it settles it, use `factory withdraw <card>` with that card's id or a unique prefix of at least 8 characters. Only an answer in the card is a yes to its approval.
 
 If an agent is blocked on a permission prompt, don't approve it. Stop it and restate the task so
 it isn't needed, or ask the person.

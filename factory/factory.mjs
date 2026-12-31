@@ -143,11 +143,16 @@ function questionMessage(words, values, max, what = "A message") {
   const questions = checkedQuestions(values.questions);
   return { text: [intro, questionLines(questions)].filter(Boolean).join("\n"), introduction: intro, questions, card: randomUUID() };
 }
-const openCards = (messages) => [...new Map(messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).map((m) => [m.card, m])).values()].sort((a, b) => a.at - b.at);
-const cardNotice = (messages, issue) => {
-  const card = openCards(messages).filter((m) => m.with !== "jiyu").at(-1);
-  return card ? `\n\nYour card is still open. If this answers it: ${SELF} withdraw${issue === undefined ? "" : ` ${issue}`}${card.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}` : "";
+const openCards = (messages) => [...new Map(messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).map((m) => [m.card, m])).values()];
+const cardNotice = (messages) => {
+  const cards = openCards(messages).filter((m) => m.with !== "jiyu");
+  return cards.length ? `\n\n${cards.map((m) => `Your card is still open. If this answers it: ${SELF} withdraw ${m.card}${m.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}`).join("\n")}` : "";
 };
+function cardForWithdrawal(messages, prefix) {
+  const matches = openCards(messages).filter((m) => m.card.startsWith(prefix));
+  if (matches.length !== 1) refuse(matches.length ? "Several of your open cards match. Pass a longer card id." : "No matching open card of yours.");
+  return matches[0];
+}
 const closeCards = (messages) => { for (const m of messages) if (m?.card && !m.closedAt && !m.answeredAt) m.closedAt = Date.now(); };
 const projectMessages = (s, id) => [...(s.chat ?? []).filter((m) => m.manager === id), (id === LEAD ? s : managerRef(s, id)).question].filter(Boolean);
 function answerSet(message, file) {
@@ -2022,7 +2027,7 @@ const HOME = {
       : ["jiyu", "review"].includes(issue.status) ? `Look into it, then: ${SELF} home propose ${id} "<your thoughts, concerns and plan>" [--project p]. Hand nothing over before they accept.`
         : issue.status === "handed" ? `${holders.map((h) => `${h.name} has it. Pass on what it needs: ${h.tell}.`).join("\n")} Answer: ${SELF} home reply ${id} "..."`
           : `Accepted. Hand it over: ${SELF} home hand ${id} --project ${issue.project ?? "<p>"} "<goal, reasons, limits>". Or do it yourself and: ${SELF} home complete ${id} "<what happened>". Answer: ${SELF} home reply ${id} "..."`;
-    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread, issue.id)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
+    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
   },
   // The person wants this one before the others.
   urgent: (home, [id]) => {
@@ -3096,22 +3101,20 @@ commands.ask = ({ values, positionals: words }) => {
 commands.withdraw = ({ values, positionals: words }) => {
   const found = processCaller();
   if (!isJiyu() && found.role !== "manager") refuseCaller("Only the card's owner may withdraw it.");
+  if (words.length !== 1 || words[0].length < 8) refuse("Use: factory withdraw <card> (at least 8 characters of its id).");
+  const [prefix] = words;
   if (isJiyu()) {
-    if (values.project || values.manager || words.length > 1) refuse("Use: factory withdraw [issue].");
+    if (values.project || values.manager) refuse("Use: factory withdraw <card>.");
     changeHome((home) => {
-      const messages = words.length ? issueOf(home, words[0], ...OPEN, "complete").thread : home.chat;
-      const card = openCards(messages.filter((m) => m.by === "jiyu")).at(-1);
-      if (!card) refuse("No open card of yours here.");
-      closeCards([card]);
+      const messages = [...home.chat, ...home.issues.flatMap((i) => i.thread)].filter((m) => m.by === "jiyu");
+      closeCards([cardForWithdrawal(messages, prefix)]);
     });
   } else {
-    if (words.length) refuse("Use: factory withdraw.");
     const project = currentProject(values.project);
     mutate(project, (s) => {
       const id = caller(s);
       if (!id || (values.manager && values.manager !== id)) refuseCaller("Only the card's owner may withdraw it.");
-      const messages = projectMessages(s, id), card = openCards(messages).at(-1);
-      if (!card) refuse("No open card of yours here.");
+      const messages = projectMessages(s, id), card = cardForWithdrawal(messages, prefix);
       closeCards(messages.filter((m) => m.card === card.card));
       const holder = id === LEAD ? s : managerRef(s, id);
       if (holder.question?.card === card.card) holder.question = null;
@@ -3302,7 +3305,7 @@ Used by the manager
   check ["command"] [--repo id]   what must pass before a merge
   merge <task>                    merge an approved task
   chat <text>                     write to the person, on Home: an answer to what they wrote, not a report
-  withdraw [issue]               withdraw your latest open card here (Jiyu: optionally in an issue)
+  withdraw <card>                 withdraw your card by id or a unique prefix of at least 8 characters
   send <project>[/<manager>] <text>
                                   message another manager; it waits until they can take it
   ask <question> [--issue n | --task id]      ask Jiyu, or the person when Jiyu isn't running
