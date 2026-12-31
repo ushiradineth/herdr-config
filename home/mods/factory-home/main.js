@@ -117,6 +117,11 @@ export default class FactoryHome extends View {
     this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text]);
     if (checking()) return;
     this.takeRequest(cx);
+    cx.timer.every(100, (cx) => {
+      this.takeRequest(cx);
+      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
+      if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
+    });
     cx.spawn(async (cx) => {
       try {
         const saved = JSON.parse(await readTextFile(DRAFTS) ?? "{}");
@@ -519,8 +524,8 @@ export default class FactoryHome extends View {
         const picked = a.picks?.includes(o.id);
         return v_flex().id(`${id}-${q.id}-${o.id}`).w_full().min_w(0).px(9).py(7).gap(3).rounded(7).border_1().border_color(t.border).bg(picked ? t.selected : t.background)
           .when(!c.sending, (el) => el.cursor_pointer().hover((s) => s.bg(picked ? t.selected : t.hover)).on_click((_e, cx) => this.pickCard(c, q, o.id, cx)))
-          .child(h_flex().w_full().min_w(0).gap(7).child(div().flex_1().min_w(0).whitespace_normal().child(o.label))
-            .when(Boolean(picked), (el) => el.child(div().flex_none().child("✓"))))
+          .child(h_flex().w_full().min_w(0).gap(7).items_center().child(div().flex_1().min_w(0).whitespace_normal().child(o.label))
+            .child(div().flex_none().size(14).when(Boolean(picked), (el) => el.child(svg("mods/factory-home/accept.svg").size(14).flex_none()))))
           .when(Boolean(o.then), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim).child(o.then)))
           .when(Boolean(o.suggested), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Suggested")));
       }))
@@ -884,8 +889,9 @@ export default class FactoryHome extends View {
     if (this.isOn(x)) rows.push(h_flex().w_full().mt(6).gap(8).items_end().child(face())
       .child(h_flex().h(34).px(13).gap(4).items_center().rounded(17).border_1().border_color(t.border).text_size(16).text_color(t.muted)
         .children([0, 1, 2].map((i) => div().w(7).flex_none().frames([0, 1, 2, 3].map((n) => (n === i ? "•" : "·")), 260)))));
-    this.newest = rows.length - 1;
-    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(rows.map((row) => row.flex_none()));
+    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(rows.map((row, i) => i === rows.length - 1
+      ? div().id(`home-newest-${x.id}-${i}`).w_full().flex_none().on_size_change(() => { this.newest = i; }).child(row)
+      : row.flex_none()));
   }
 
   issueWork(t, x) {
@@ -1036,11 +1042,6 @@ export default class FactoryHome extends View {
 
   render(cx) {
     const t = theme();
-    if (!checking()) {
-      this.takeRequest(cx);
-      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
-      if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
-    }
     const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);
     const error = this.draftError || this.error || this.loadError;

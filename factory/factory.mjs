@@ -143,16 +143,11 @@ function questionMessage(words, values, max, what = "A message") {
   const questions = checkedQuestions(values.questions);
   return { text: [intro, questionLines(questions)].filter(Boolean).join("\n"), introduction: intro, questions, card: randomUUID() };
 }
-const openCards = (messages) => [...new Map(messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).map((m) => [m.card, m])).values()];
-const cardNotice = (messages) => {
-  const cards = openCards(messages).filter((m) => m.with !== "jiyu");
-  return cards.length ? `\n\n${cards.map((m) => `Your card is still open. If this answers it: ${SELF} withdraw ${m.card}${m.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}`).join("\n")}` : "";
+const openCards = (messages) => [...new Map(messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).map((m) => [m.card, m])).values()].sort((a, b) => a.at - b.at);
+const cardNotice = (messages, issue) => {
+  const card = openCards(messages).filter((m) => m.with !== "jiyu").at(-1);
+  return card ? `\n\nYour card is still open. If this answers it: ${SELF} withdraw${issue === undefined ? "" : ` ${issue}`}${card.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}` : "";
 };
-function cardForWithdrawal(messages, prefix) {
-  const matches = openCards(messages).filter((m) => m.card.startsWith(prefix));
-  if (matches.length !== 1) refuse(matches.length ? "Several of your open cards match. Pass a longer card id." : "No matching open card of yours.");
-  return matches[0];
-}
 const closeCards = (messages) => { for (const m of messages) if (m?.card && !m.closedAt && !m.answeredAt) m.closedAt = Date.now(); };
 const projectMessages = (s, id) => [...(s.chat ?? []).filter((m) => m.manager === id), (id === LEAD ? s : managerRef(s, id)).question].filter(Boolean);
 function answerSet(message, file) {
@@ -205,22 +200,22 @@ function answerCard(card, file) {
   for (const project of projects()) {
     const state = load(project), message = managersOf(state).flatMap((m) => projectMessages(state, m.id).map((q) => ({ ...q, manager: m.id }))).find((m) => m.card === card);
     if (!message) continue;
-    const text = mutate(project, (s) => {
+    let text;
+    const sent = post(project, message.manager, (s) => {
       const messages = projectMessages(s, message.manager), asked = messages.find((m) => m.card === card);
       const holder = message.manager === LEAD ? s : managerRef(s, message.manager);
       if (asked.issue && loadHome().issues.some((i) => String(i.id) === String(asked.issue) && i.status === "archived")) refuse("Already answered.");
       if (holder.question?.card === card && holder.question.with === "jiyu") refuse("This question is with Jiyu. Raise it first.");
-      const { text, ...answer } = answerSet(asked, file), manager = managerRef(s, message.manager);
-      if (!liveTerminals().has(manager.terminal)) refuse(`${titleOf(manager)} isn't running.`);
-      if (exec("hc", ["send", manager.terminal, `${NEWS} the person answers your question:\n${text}\n\nAnswer them on Home, if it needs one: ${SELF} chat "..."`], { timeout: 20000 }).code !== 0) refuse(`${titleOf(manager)} can't take a message now. Nothing changed.`);
+      const { text: said, ...answer } = answerSet(asked, file);
+      text = said;
       for (const m of messages) if (m.card === card) Object.assign(m, answer);
       closeCards(messages.filter((m) => m.with !== "jiyu"));
       if (holder.question?.with !== "jiyu") holder.question = null;
       chatted(s, message.manager, "person", text);
-      return text;
+      return fromPerson(`${NEWS} the person answers your question:\n${text}\n\nAnswer them on Home, if it needs one: ${SELF} chat "..."`);
     });
     alsoJiyu(`The person answered ${project}'s question:\n${text}`);
-    return say("Sent.");
+    return say(sent.delivered ? "Sent." : sent.text);
   }
   const result = changeHome((home) => {
     const issue = home.issues.find((i) => i.thread.some((m) => m.card === card));
@@ -1046,11 +1041,15 @@ commands.retire = ({ values, positionals: [id] }) => {
       for (const flag of ["hold", "done"]) if (entry[flag]) lead[flag] = true;
       s.handed = s.handed.filter((x) => x !== entry);
     }
+    // What still waited for it goes to the lead.
+    const left = (managerRef(s, id).mail ?? []).filter((m) => !wasSent(project, id, m)).map((m) => ({ ...m, text: `${m.text}\n\n(This was for the ${titleOf(manager)}, retired since.)` }));
+    if (left.length) s.manager.mail = [...(s.manager.mail ?? []), ...left].sort((a, b) => a.at - b.at);
     s.managers = s.managers.filter((m) => m.id !== id);
     return { moved: mine.filter((t) => t.status !== "done" && !t.archived).map((t) => t.id), resting };
   });
   resting.forEach(kill);
   kill(manager.terminal);
+  if (load(project).manager.mail?.length) runDelivery();
   say(`Retired ${titleOf(manager)}.${moved.length ? ` The lead now has ${moved.join(", ")}.` : ""}`);
 };
 
@@ -1139,7 +1138,12 @@ const switchFile = (project) => path.join(stateDir(project), "clone-switch.json"
 function finishSwitch(project) {
   const file = switchFile(project), change = JSON.parse(fs.readFileSync(file, "utf8"));
   if (change.terminals.includes(process.env.HC_TERMINAL_ID)) refuse("Finish this switch from another terminal.");
-  updateState(project, (state) => Object.assign(state, change.state));
+  // Mail arrives and leaves while a switch is interrupted: today's stands, not the snapshot's.
+  updateState(project, (state) => {
+    const mail = new Map(managersOf(state).map((m) => [m.id, m.mail]));
+    Object.assign(state, change.state);
+    for (const { id } of managersOf(state)) managerRef(state, id).mail = mail.get(id);
+  });
   for (const plan of change.plans) {
     if (fs.existsSync(plan.build)) {
       if (plan.backup && !fs.existsSync(plan.backup)) fs.renameSync(plan.repo, plan.backup);
@@ -1485,6 +1489,7 @@ commands.manager = ({ positionals: [project, id = LEAD] }) => {
   const state = load(project), manager = managerRef(state, id), role = config.roles.manager;
   const terminal = process.env.HC_TERMINAL_ID ?? refuse("Run this from a Herdr terminal.");
   mutate(project, (s) => { const m = managerRef(s, id); m.terminal = terminal; m.started = true; delete m.notice; });
+  if (manager.mail?.length) runDelivery(); // what waited is typed in once it is up
   const notice = manager.notice ? `${manager.notice}\n\n` : "";
   const start = manager.started
     ? ["--resume", manager.session, `${notice}Your terminal restarted. Run \`${SELF} status\` and continue.`]
@@ -1585,8 +1590,18 @@ function tellJiyu(text, now = false) {
   changeHome((home) => { home.news.push(text); });
   deliverLater(now);
 }
-const deliverLater = (now = false) => spawn(process.execPath, [fileURLToPath(import.meta.url), "jiyu", "deliver", ...(now ? ["--now"] : [])],
+const runDelivery = (now = false) => spawn(process.execPath, [fileURLToPath(import.meta.url), "jiyu", "deliver", ...(now ? ["--now"] : [])],
   { detached: true, stdio: "ignore" }).unref();
+// Present while Jiyu has been rung and not all of it has arrived. The delivery's files are beside the
+// state folder, like the limit readings: Home's mods would reload at every change in it.
+const RING = `${STATE}-ring`;
+const ring = () => fs.writeFileSync(RING, "");
+const deliverLater = (now = false) => { ring(); runDelivery(now); };
+// hc waits for a person's unfinished draft, so a send has a limit. One that was cut short didn't arrive.
+function typeInto(terminal, text, env = { ...process.env, HC_TERMINAL_ID: "" }) { // empty: no <hc from> tag
+  try { return exec("hc", ["send", terminal, text], { env, timeout: 20000 }).code === 0; }
+  catch { return false; }
+}
 // Types the waiting news into Jiyu. Put back when Herdr doesn't take it: Jiyu is still starting, or blocked.
 const NEWS = "From Home:"; // starts what this program types itself, so `heard` can tell it from the person
 // Issues the person wrote in wait in Jiyu's inbox (`inbox`: since when, and from which message). Jiyu hears once
@@ -1606,8 +1621,7 @@ function sendNews(terminal, person = true) {
     let sent = false;
     try {
       // Empty is explicit: removing it lets hc fall back to the calling process.
-      const result = exec("hc", ["send", terminal, text], { env: { ...process.env, HC_TERMINAL_ID: "" } });
-      sent = result.code === 0;
+      sent = typeInto(terminal, text);
       if (sent) changeHome((home) => { home.on = "jiyu"; });
       return sent;
     } finally {
@@ -1622,7 +1636,7 @@ function sendNews(terminal, person = true) {
   const parts = [...news];
   if (list.length) parts.push(`Waiting for you on Home:\n${list.map((x) => `- Issue ${x.id}${x.urgent ? ", urgent" : ""}: ${nameOf(x)}`).join("\n")}\nPick one when it fits, urgent first: ${SELF} home take <n>`);
   if (!parts.length) return false;
-  if (exec("hc", ["send", terminal, `${NEWS}\n${parts.join("\n\n")}`]).code === 0) {
+  if (typeInto(terminal, `${NEWS}\n${parts.join("\n\n")}`, process.env)) {
     changeHome((home) => { if (home.on === "jiyu") home.on = null; });
     return true;
   }
@@ -1632,8 +1646,9 @@ function sendNews(terminal, person = true) {
   });
   return false;
 }
+// One process carries everything that waits, for Jiyu and for every manager.
 function deliver(now) {
-  const lock = path.join(STATE, "deliver.lock"), up = jiyuTerminal();
+  const lock = `${STATE}-deliver.lock`, up = jiyuTerminal();
   if (now && up) sendNews(up, RESTING.has(wordOf(liveTerminals().get(up))));
   let pid = 0;
   try { pid = Number(fs.readFileSync(lock, "utf8")); } catch {}
@@ -1641,16 +1656,144 @@ function deliver(now) {
   if (pid && exec("ps", ["-ww", "-o", "command=", "-p", String(pid)]).out.includes("jiyu deliver")) return;
   fs.writeFileSync(lock, String(process.pid));
   try {
-    while (hasMail()) {
-      const terminal = jiyuTerminal();
-      if (!terminal) return; // told when Jiyu starts
-      if (RESTING.has(wordOf(liveTerminals().get(terminal))) && sendNews(terminal)) continue;
-      sleep(2000);
-      exec("hc", ["wait", "--timeout", "540", terminal]);
-    }
+    while (carry()) sleep(3000);
   } finally { fs.rmSync(lock, { force: true }); }
-  if (hasMail()) deliverLater(); // came in while this one was leaving
+  if (carry()) runDelivery(); // came in while this one was leaving
 }
+// Tries what waits, once. True while some of it is for an agent that runs.
+function carry() {
+  let waits = false;
+  const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
+  for (const { project, id, terminal } of boxes) {
+    if (!live.has(terminal) && !fs.existsSync(sentFile(project, id))) continue; // not running: a later command looks again
+    try { waits = !["none", "gone"].includes(flush(project, id, live)) || waits; }
+    catch { waits = true; }
+  }
+  // Jiyu's goes only when it was rung: what a chat leaves for Jiyu rides along with the next news.
+  if (fs.existsSync(RING)) {
+    fs.rmSync(RING, { force: true });
+    const terminal = hasMail() ? jiyuTerminal() : null;
+    if (terminal && RESTING.has(wordOf(liveTerminals().get(terminal)))) sendNews(terminal);
+    if (hasMail()) {
+      ring();
+      waits ||= Boolean(jiyuTerminal()); // else: told when Jiyu starts
+    }
+  }
+  return waits;
+}
+
+// ---- mail: what is for a manager is stored in its project first, then typed into its terminal
+
+const mailboxes = () => projects().flatMap((project) => managersOf(load(project)).filter((m) => m.mail?.length).map(({ id, terminal }) => ({ project, id, terminal })));
+const called = (project, manager) => `${project}'s ${manager.title && manager.title !== "Manager" ? manager.title : "manager"}`;
+// The person's words are typed as they are, marked as theirs. All else starts with whose it is.
+const fromPerson = (text) => ({ from: "person", person: true, text });
+const typed = (message) => (message.person ? message.text : `From ${message.from}: ${message.text}`);
+// Whose words this command carries; null: the person's.
+function senderName() {
+  const me = process.env.HC_TERMINAL_ID;
+  if (!me) return null;
+  if (isJiyu()) return "Jiyu";
+  for (const state of projects().map(load)) {
+    const manager = managersOf(state).find((m) => m.terminal === me);
+    if (manager) return called(state.project, manager);
+    const task = state.tasks.find((t) => [t.terminal, t.reviewer].includes(me));
+    if (task) return `${state.project}'s ${task.id} ${task.reviewer === me ? "reviewer" : "worker"}`;
+  }
+  return `an agent in terminal ${me}`;
+}
+function letter(words, answers = false) {
+  const from = senderName();
+  return from ? { from, text: words }
+    : fromPerson(`${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${words}\n\nAnswer them on Home, if it needs one: ${SELF} chat "..."`);
+}
+
+const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// Held while a mailbox's oldest message is typed, so no two processes type it. A file beside the state
+// folder, not a field in it: a try that types nothing changes no state. null: another has it.
+function claimMail(project, id) {
+  const file = `${STATE}-claim-${project}.${id}`;
+  for (let tries = 0; tries < 2; tries++) {
+    try { fs.writeFileSync(file, String(process.pid), { flag: "wx" }); return file; }
+    catch (e) { if (e.code !== "EEXIST") throw e; }
+    let held;
+    try { held = Date.now() - fs.statSync(file).mtimeMs < MINUTE && running(Number(fs.readFileSync(file, "utf8"))); }
+    catch { continue; } // let go this moment
+    if (held) return null;
+    fs.rmSync(file, { force: true }); // its process died, or is long past hc's limit
+  }
+  return null;
+}
+// The id of a mailbox's message that hc took and that has not left the state yet. Beside the state folder
+// too: the project's lock can be busy just then, and the message must not be typed again.
+const sentFile = (project, id) => `${STATE}-sent-${project}.${id}`;
+const wasSent = (project, id, message) => { try { return fs.readFileSync(sentFile(project, id), "utf8") === message.id; } catch { return false; } };
+// Herdr counts a turn each time an agent leaves working: idle before the first, it has yet to work on its start prompt.
+const starting = (terminal) => !wordOf(terminal) || (wordOf(terminal) === "idle" && !terminal.turn);
+// Types a manager's oldest message. It leaves the state only once hc took it.
+function sendMail(project, id, live) {
+  const stored = () => managerRef(load(project), id);
+  if (!stored().mail?.length) return "none";
+  const claim = claimMail(project, id);
+  if (!claim) return "busy";
+  try {
+    const manager = stored(), message = manager.mail?.[0]; // read again: another may have just typed it
+    if (!message) return "none";
+    if (!wasSent(project, id, message)) {
+      const terminal = live.get(manager.terminal);
+      if (!terminal) return "gone";
+      if (starting(terminal) || wordOf(terminal) === "blocked") return "waits";
+      if (!typeInto(manager.terminal, typed(message))) return "waits";
+      fs.writeFileSync(sentFile(project, id), message.id);
+    }
+    mutate(project, (s) => { const m = managerRef(s, id); m.mail = m.mail.filter((x) => x.id !== message.id); });
+    fs.rmSync(sentFile(project, id), { force: true });
+    return "sent";
+  } finally { fs.rmSync(claim, { force: true }); }
+}
+// Oldest first, until one doesn't go.
+function flush(project, id, live = liveTerminals()) {
+  let result;
+  do result = sendMail(project, id, live); while (result === "sent");
+  return result;
+}
+// The one way into a manager's terminal. `make` runs under the project's lock, so what else the sender
+// changes is stored together with the message. Returns whether it arrived, and what to tell the sender.
+function post(project, id, make) {
+  let message;
+  mutate(project, (s) => {
+    message = { id: randomUUID(), at: Date.now(), ...make(s) };
+    (managerRef(s, id).mail ??= []).push(message);
+  });
+  // Stored is enough to succeed: whatever goes wrong from here, it waits.
+  try {
+    for (let tries = 0; flush(project, id) === "busy" && tries < 25; tries++) sleep(200); // another is on an older one
+  } catch {}
+  const state = load(project), manager = managerRef(state, id), who = called(project, manager);
+  const stored = manager.mail?.some((m) => m.id === message.id);
+  const delivered = !stored || wasSent(project, id, message);
+  let up = true;
+  if (stored) runDelivery(); // to type it, or to take out one that was typed
+  if (!delivered) {
+    try { up = liveTerminals().has(manager.terminal); } catch {}
+  }
+  const text = delivered ? `Sent to ${who}.` : up ? `Stored; ${who} gets it when it can.` : `Stored; ${who} isn't running and gets it once opened: ${SELF} open ${project}`;
+  return { delivered, text: `${text}${state.status === "finished" ? " The project is finished." : ""}` };
+}
+// Whether a delivery could get any mail through: some of it is for a manager that runs.
+function deliverable() {
+  const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
+  return boxes.some((box) => live.has(box.terminal));
+}
+// Mail that has waited more than a minute, and why.
+function unread(project, manager, live) {
+  const mail = manager.mail ?? [];
+  if (!mail.some((m) => Date.now() - m.at > MINUTE)) return [];
+  const terminal = live.get(manager.terminal);
+  const why = !terminal ? "not running" : wordOf(terminal) === "blocked" ? "needs permission" : starting(terminal) ? "starting" : "its terminal takes no message";
+  return [`${mail.length === 1 ? "1 message waits" : `${mail.length} messages wait`} for ${called(project, manager)} (${why})`];
+}
+
 const short = (text, max, what) => {
   const line = (text ?? "").trim();
   return line && line.length <= max ? line : refuse(`${what} is 1 to ${max} characters.`);
@@ -1715,13 +1858,12 @@ const holdersOf = (id) => projects().flatMap((project) => {
   const state = load(project);
   return (state.handed ?? []).filter((x) => String(x.issue) === String(id)).map((entry) => ({ state, entry }));
 });
-function tellHolder(issue, text, state, entry, terminal) {
+function tellHolder(issue, text, state, entry) {
   if (!entry) return holdersOf(issue.id).map((h) => tellHolder(issue, text, h.state, h.entry)).join("");
   const who = `${state.project}/${entry.manager ?? LEAD}`;
   try {
-    terminal ??= managerRef(state, entry.manager ?? LEAD).terminal;
-    const sent = terminal && exec("hc", ["send", terminal, `${NEWS} ${text}`], { timeout: 20000 }).code === 0;
-    return sent ? `\n${who} has been told.` : `\n${who} could NOT be told. Tell them: ${text}`;
+    const { delivered } = post(state.project, entry.manager ?? LEAD, () => ({ from: "Home", text }));
+    return delivered ? `\n${who} has been told.` : `\n${who} has not had it yet. It is stored and gets there when it can.`;
   } catch {
     return `\n${who} could NOT be told. Tell them: ${text}`;
   }
@@ -1880,7 +2022,7 @@ const HOME = {
       : ["jiyu", "review"].includes(issue.status) ? `Look into it, then: ${SELF} home propose ${id} "<your thoughts, concerns and plan>" [--project p]. Hand nothing over before they accept.`
         : issue.status === "handed" ? `${holders.map((h) => `${h.name} has it. Pass on what it needs: ${h.tell}.`).join("\n")} Answer: ${SELF} home reply ${id} "..."`
           : `Accepted. Hand it over: ${SELF} home hand ${id} --project ${issue.project ?? "<p>"} "<goal, reasons, limits>". Or do it yourself and: ${SELF} home complete ${id} "<what happened>". Answer: ${SELF} home reply ${id} "..."`;
-    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
+    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread, issue.id)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
   },
   // The person wants this one before the others.
   urgent: (home, [id]) => {
@@ -1958,13 +2100,14 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
   say(typeof result === "string" ? result : result?.say ?? "Home updated.");
 };
 // Gives an accepted issue to a factory or moves one already handed over.
-function finishHandOver(project, boss, told = "") {
-  say(`${project} has it. Its manager starts it when it fits the work in hand.${told}`);
-  if (RESTING.has(wordOf(liveTerminals().get(boss.terminal)))) must("hc", ["send", boss.terminal, `${NEWS} there is new work the person approved. Run: ${SELF} status`]);
+function finishHandOver(project, manager, told = "") {
+  const sent = post(project, manager, () => ({ from: "Home", text: `there is new work the person approved. Run: ${SELF} status` }));
+  say(`${project} has it. Its manager starts it when it fits the work in hand.${sent.delivered ? "" : `\n${sent.text}`}${told}`);
 }
 function handOver([id, ...words], { project, manager, also, from }) {
   if (!project) refuse("Pass --project <project> [--manager <manager>].");
-  const text = short(words.join(" "), 4000, "What to hand over"), boss = managerRef(load(project), manager);
+  const text = short(words.join(" "), 4000, "What to hand over");
+  managerRef(load(project), manager);
   const nextManager = manager ?? LEAD;
   let oldHolder;
   changeHome((home) => {
@@ -1998,7 +2141,7 @@ function handOver([id, ...words], { project, manager, also, from }) {
   });
   const issue = loadHome().issues.find((x) => String(x.id) === String(id));
   const told = oldHolder ? tellHolder(issue, `Issue ${id} (${nameOf(issue)}) went to ${project}/${nextManager}. Stop work at a safe point, keep its files, start and merge nothing more for it, and tell Jiyu what is left out.`, oldHolder.state, oldHolder.entry) : "";
-  finishHandOver(project, boss, told);
+  finishHandOver(project, nextManager, told);
 }
 
 // ---- How a factory is doing, in its manager's words: reports, measures of success, and what it learns
@@ -2132,11 +2275,11 @@ function lookupCaller(until) {
 
 function checksCaller(command, args) {
   if (command === "home") return [...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer"].includes(args.positionals[0]);
-  return ["withdraw", "chat", "allow", "deny", "answer", "tell", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
+  return ["withdraw", "chat", "allow", "deny", "answer", "tell", "send", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
 }
 function enforceCaller(command, args, found, claimed) {
   if (found.name === "unknown") refuseCaller("Can't tell who is calling. Run it from its own terminal.");
-  if (found.name !== "person" && ["withdraw", "tell", "raise", "take", "report", "ask", "answer", "verdict"].includes(command) && claimed.name !== found.name) refuseCaller("An agent must call from its own terminal. Nothing changed.");
+  if (found.name !== "person" && ["withdraw", "tell", "send", "raise", "take", "report", "ask", "answer", "verdict"].includes(command) && claimed.name !== found.name) refuseCaller("An agent must call from its own terminal. Nothing changed.");
   // Existing command helpers keep their form; only checked commands use the detected terminal.
   if (found.terminal && found.name !== "person") process.env.HC_TERMINAL_ID = found.terminal;
   else delete process.env.HC_TERMINAL_ID;
@@ -2214,7 +2357,7 @@ commands.heard = ({ positionals: [terminal] }) => {
     if (!text) continue;
     if (ended) { ended = false; person = false; }
     // A long message from an agent arrives wrapped as pasted text.
-    if (!/^(?:<pasted_content[^>]*>\s*)?(<hc |<task-notification|<local-command|From Home:|This session is being continued|Your terminal restarted)/.test(text)) person = true;
+    if (!/^(?:<pasted_content[^>]*>\s*)?(<hc |<task-notification|<local-command|From Home:|From Jiyu:|From an agent in terminal |From [a-z][a-z0-9-]*'s |This session is being continued|Your terminal restarted)/.test(text)) person = true;
   }
   say(person ? "person" : "agent");
 };
@@ -2320,6 +2463,7 @@ commands.overview = () => {
       const question = m.id === LEAD ? s.question : m.question;
       say(`  ${titleOf(m)} (${m.id}): ${live.has(m.terminal) ? `${m.terminal} ${wordOf(live.get(m.terminal)) ?? "starting"}` : "not running"}${m.duty ? `, ${m.duty}` : ""}`);
       if (question) say(`    asks ${question.with === "jiyu" ? "Jiyu" : "the person"}: ${agentText(question).replace(/\n/g, "\n    ")}`);
+      for (const line of unread(name, m, live)) say(`    ${line}`);
     }
     if (s.summary && s.status === "finished") say(`  finished: ${s.summary}`);
   }
@@ -2367,20 +2511,18 @@ commands.chat = ({ values, positionals: words }) => {
   if (isJiyu() || isWorking()) refuseCaller(`This is between the person and a manager. Use: ${SELF} tell --project ${project} "..."`);
   if (values.questions !== undefined) refuseCaller("Only a manager asks questions in this chat.");
   const text = short(words.join(" "), 5000, "A message");
-  let content;
-  const asked = mutate(project, (s) => {
+  let content, asked;
+  const sent = post(project, id, (s) => {
     content = { text, ...replyTo((s.chat ?? []).filter((m) => m.manager === id), values.to) };
-    const manager = managerRef(s, id), holder = id === LEAD ? s : manager, asked = holder.question;
-    const messages = projectMessages(s, id);
-    const answers = asked && !asked.card && asked.with !== "jiyu";
-    if (!liveTerminals().has(manager.terminal)) refuse(`${titleOf(manager)} isn't running.`);
-    if (exec("hc", ["send", manager.terminal, `${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${personText(content)}${cardNotice(messages)}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`], { timeout: 20000 }).code !== 0) refuse(`${titleOf(manager)} can't take a message now: its terminal waits for something. Look there first.`);
+    const manager = managerRef(s, id), holder = id === LEAD ? s : manager, open = holder.question;
+    const answers = open && !open.card && open.with !== "jiyu";
+    asked = answers ? open : null;
     chatted(s, id, "person", text, Date.now(), content);
     if (answers) holder.question = null;
-    return answers ? asked : null;
+    return fromPerson(`${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${personText(content)}${cardNotice(projectMessages(s, id))}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`);
   });
   alsoJiyu(`The person ${asked ? `answered ${project}'s ${titleOf(manager)}, who asked: ${agentText(asked)}\nTheir answer` : `wrote to ${project}'s ${titleOf(manager)}`}: ${personText(content)}`);
-  say("Sent.");
+  say(sent.delivered ? "Sent." : sent.text);
 };
 
 // ---- A Claude agent's permission prompt, for the person to answer on Home
@@ -2446,10 +2588,16 @@ commands.deny = ({ positionals: [terminal, key] }) => {
 
 commands.tell = ({ values, positionals: words }) => {
   const text = words.join(" ") || refuse("Tell them what?");
-  const state = load(values.project ?? refuse("Pass --project.")), manager = managerRef(state, values.manager);
-  if (!liveTerminals().has(manager.terminal)) refuse(`${titleOf(manager)} isn't running. Run: ${SELF} open ${state.project}`);
-  must("hc", ["send", manager.terminal, `${isJiyu() ? "From Jiyu: " : ""}${text}`]);
-  say(`Sent to ${state.project}'s ${titleOf(manager)}.`);
+  const project = values.project ?? refuse("Pass --project.");
+  managerRef(load(project), values.manager);
+  say(post(project, values.manager ?? LEAD, () => letter(text)).text);
+};
+// Between managers: what `hc send` did, kept until it arrives.
+commands.send = ({ positionals: [to, ...words] }) => {
+  const [project, id = LEAD, ...more] = (to ?? "").split("/"), text = words.join(" ");
+  if (!project || !id || more.length || !text) refuse(`Usage: ${SELF} send <project>[/<manager>] "<text>"`);
+  managerRef(load(project), id);
+  say(post(project, id, () => letter(text)).text);
 };
 
 // What a task waits for must exist, not be shelved unfinished, and not wait for the task itself.
@@ -2948,20 +3096,22 @@ commands.ask = ({ values, positionals: words }) => {
 commands.withdraw = ({ values, positionals: words }) => {
   const found = processCaller();
   if (!isJiyu() && found.role !== "manager") refuseCaller("Only the card's owner may withdraw it.");
-  if (words.length !== 1 || words[0].length < 8) refuse("Use: factory withdraw <card> (at least 8 characters of its id).");
-  const [prefix] = words;
   if (isJiyu()) {
-    if (values.project || values.manager) refuse("Use: factory withdraw <card>.");
+    if (values.project || values.manager || words.length > 1) refuse("Use: factory withdraw [issue].");
     changeHome((home) => {
-      const messages = [...home.chat, ...home.issues.flatMap((i) => i.thread)].filter((m) => m.by === "jiyu");
-      closeCards([cardForWithdrawal(messages, prefix)]);
+      const messages = words.length ? issueOf(home, words[0], ...OPEN, "complete").thread : home.chat;
+      const card = openCards(messages.filter((m) => m.by === "jiyu")).at(-1);
+      if (!card) refuse("No open card of yours here.");
+      closeCards([card]);
     });
   } else {
+    if (words.length) refuse("Use: factory withdraw.");
     const project = currentProject(values.project);
     mutate(project, (s) => {
       const id = caller(s);
       if (!id || (values.manager && values.manager !== id)) refuseCaller("Only the card's owner may withdraw it.");
-      const messages = projectMessages(s, id), card = cardForWithdrawal(messages, prefix);
+      const messages = projectMessages(s, id), card = openCards(messages).at(-1);
+      if (!card) refuse("No open card of yours here.");
       closeCards(messages.filter((m) => m.card === card.card));
       const holder = id === LEAD ? s : managerRef(s, id);
       if (holder.question?.card === card.card) holder.question = null;
@@ -2972,27 +3122,32 @@ commands.withdraw = ({ values, positionals: words }) => {
 
 commands.answer = ({ values, positionals: words }) => {
   const project = currentProject(values.project), state = load(project), text = words.join(" "), id = chosenManager(state, values);
-  mutate(project, (s) => {
-    if (text) must("hc", ["send", managerRef(s, id).terminal, `${isJiyu() ? "From Jiyu: " : ""}${text}`]);
-    const holder = id === LEAD ? s : managerRef(s, id);
+  // Closes the question; true when one was open.
+  const settle = (s) => {
+    const holder = id === LEAD ? s : managerRef(s, id), open = Boolean(holder.question);
     closeCards(holder.question?.with === "jiyu" ? [holder.question] : projectMessages(s, id));
     holder.question = null;
-  });
-  say(text ? "Sent." : "Cleared.");
+    return open;
+  };
+  if (!text) {
+    mutate(project, settle);
+    return say("Cleared.");
+  }
+  const sent = post(project, id, (s) => letter(text, settle(s)));
+  say(sent.delivered ? "Sent." : sent.text);
 };
 
 commands.finish = ({ values, positionals: words }) => {
   const project = currentProject(values.project), summary = words.join(" ") || refuse("Summarize what was built.");
   const me = chosenManager(load(project), values);
   if (me !== LEAD) {
-    const lead = mutate(project, (s) => {
+    const sent = post(project, LEAD, (s) => {
       const open = s.tasks.filter((t) => ownerOf(t) === me && !t.archived && t.status !== "done" && t.status !== "stopped");
       if (open.length) refuse(`Still open: ${open.map((t) => `${t.id} (${t.status})`).join(", ")}.`);
       Object.assign(managerRef(s, me), { summary, question: null });
-      return s.manager.terminal;
+      return { from: called(project, managerRef(s, me)), text: `my part is finished: ${summary}` };
     });
-    if (liveTerminals().has(lead)) exec("hc", ["send", lead, `${titleOf(managerRef(load(project), me))} finished: ${summary}`]);
-    return say("Reported to the lead.");
+    return say(sent.delivered ? "Reported to the lead." : sent.text);
   }
   mutate(project, (s) => {
     const open = s.tasks.filter((t) => !t.archived && t.status !== "done" && t.status !== "stopped");
@@ -3015,6 +3170,7 @@ function describe(state, live, archived = false) {
   if (hired.length) for (const m of managersOf(state)) lines.push(`* ${titleOf(m)} (${m.id}${m.id === me ? ", you" : ""}${m.terminal ? ` ${m.terminal}` : ""}${live.has(m.terminal) ? "" : ", not running"}): ${m.duty ?? "leads, and has everything else"}${m.summary ? ` | finished: ${m.summary}` : ""}`);
   if (state.question) lines.push(`Waiting on ${state.question.with === "jiyu" ? "Jiyu" : "the person"}: ${agentText(state.question)}`);
   for (const m of hired) if (m.question) lines.push(`${titleOf(m)} is waiting on ${m.question.with === "jiyu" ? "Jiyu" : "the person"}: ${agentText(m.question)}`);
+  for (const m of managersOf(state)) lines.push(...unread(state.project, m, live));
   for (const t of state.tasks) {
     if (t.archived) continue;
     const address = agentOf(t), word = wordOf(live.get(address));
@@ -3103,7 +3259,7 @@ const HELP = `factory: a manager agent per project, with workers under it
   jiyu                            go to Jiyu, who oversees every factory, or start it
   config                          merged configuration as JSON
   overview                        every factory: managers, open work, questions
-  tell --project p <text>         message a manager
+  tell --project p <text>         message a manager; it waits until the manager can take it
   open [name]                     go to a project's manager, or restart it
   move <name> <repo> [--base c]   move a project into an existing ~/Code/<repo>: commits, worktrees, tasks, manager.
                                   Stops its agents. --base: the repo's commit the project was copied from
@@ -3146,7 +3302,9 @@ Used by the manager
   check ["command"] [--repo id]   what must pass before a merge
   merge <task>                    merge an approved task
   chat <text>                     write to the person, on Home: an answer to what they wrote, not a report
-  withdraw <card>                 withdraw your card by id or a unique prefix of at least 8 characters
+  withdraw [issue]               withdraw your latest open card here (Jiyu: optionally in an issue)
+  send <project>[/<manager>] <text>
+                                  message another manager; it waits until they can take it
   ask <question> [--issue n | --task id]      ask Jiyu, or the person when Jiyu isn't running
   finish <summary>                the project is complete
   report win|setback|blocker <text> [--next <text>] [--issue n | --task id]
@@ -3227,6 +3385,11 @@ function main([command, ...argv]) {
     try { project = currentProject(command === "move" ? args.positionals[0] : args.values.project); }
     catch (e) { if (!(e instanceof Refusal) && e.code !== "ENOENT") throw e; }
     if (interrupted.includes(project)) refuse(`An interrupted repository switch needs: factory uploads --from <folder> --project ${project} --no-open`);
+  }
+  // A delivery ends when nobody can take what waits, so every command looks again. Home's mods run
+  // some at each change in the state folder, so a delivery that types nothing must change nothing there.
+  if (command !== "limits" && !(command === "jiyu" && args.positionals[0] === "deliver")) {
+    try { if (deliverable()) runDelivery(); } catch {}
   }
   if (!checksCaller(command, args)) return commands[command](args);
   const found = processCaller(), terminal = process.env.HC_TERMINAL_ID;

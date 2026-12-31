@@ -43,6 +43,8 @@ function find(node, id) {
 export default class FactoryStatus extends View {
   init(_props, cx) {
     if (checking()) return;
+    this.sync(cx);
+    cx.timer.every(100, (cx) => this.sync(cx));
     this.loadFactory(cx);
     cx.timer.every(10000, (cx) => this.loadRepo(cx));
     cx.timer.every(30000, (cx) => this.loadFactory(cx));
@@ -298,10 +300,9 @@ export default class FactoryStatus extends View {
     });
   }
 
-  render(cx) {
+  sync(cx) {
     this.syncAccent(cx);
     track();
-    const t = theme();
     const space = spaces().find((s) => s.active);
     const root = layout();
     // Factory is a page over the session.
@@ -316,14 +317,18 @@ export default class FactoryStatus extends View {
     this.syncCenter(root, tab);
     this.page = page;
     this.tab = tab;
-    const panel = find(root, "panel");
-    const body = find(root, "panel-body");
-    const open = Boolean(panel && !panel.hidden);
     const at = here();
     if (!checking() && this.repo?.key !== JSON.stringify([at.on, at.cwd])) this.loadRepo(cx);
-    const repo = this.repo ?? {}, pr = repo.pr, folder = this.folder();
+    const folder = this.folder();
     const now = { folder, repo: Boolean(this.isRepo) };
     if (!checking() && JSON.stringify(now) !== JSON.stringify(shared("factory.here"))) setShared("factory.here", now);
+  }
+
+  render(cx) {
+    const t = theme(), root = layout();
+    const panel = find(root, "panel"), body = find(root, "panel-body");
+    const open = Boolean(panel && !panel.hidden);
+    const repo = this.repo ?? {}, pr = repo.pr, folder = this.folder();
     const group = () => h_flex().flex_none().h(20).rounded(6).border_1().border_color(t.border).overflow_hidden();
     return h_flex()
       .size_full()
