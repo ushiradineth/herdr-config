@@ -933,7 +933,7 @@ export default class FactoryHome extends View {
   }
 
   issueNeeds(t) {
-    return this.issueRows(t).find(([, [label]]) => label === "Needs you")?.[1][1] ?? null;
+    return this.issueRows(t).find(([, [, , rank]]) => rank <= 1)?.[1][1] ?? null;
   }
 
   folded(id) {
