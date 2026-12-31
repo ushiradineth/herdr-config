@@ -49,6 +49,8 @@ export default class FactoryStatus extends View {
       return;
     }
     this.history = [];
+    this.homeSession = `${Date.now()}/${Math.random()}`;
+    setShared("factory.home.session", this.homeSession);
     this.sync(cx);
     cx.timer.every(100, (cx) => this.sync(cx));
     this.loadFactory(cx);
@@ -133,7 +135,8 @@ export default class FactoryStatus extends View {
     const pane = jiyu && panes().find((p) => p.terminal === jiyu);
     if (!pane || !terminals().some((x) => x.address === jiyu && x.state === "live")) return false;
     const dashboard = panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
-    if (dashboard && id !== null) {
+    const running = shared("factory.home.running");
+    if (dashboard && id !== null && running?.session === this.homeSession && running.pane === dashboard.pane && Date.now() - running.at < 500) {
       setShared("factory.home.chat", { tab: pane.tab, id });
       return true;
     }

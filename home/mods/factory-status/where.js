@@ -41,10 +41,15 @@ export function chatInFront() {
 export function terminalInFront() {
   const f = focused()
   if (centerShows() !== 'work' || !f?.pane || f.shown || chatInFront()) return null
-  const pane = panes().find((p) => p.pane === f.pane && p.terminal === f.terminal)
-  if (!pane) return null
-  const chat = terminalChat(pane.terminal)
-  return chat ? { ...chat, terminal: pane.terminal } : null
+  const mine = panes().filter((p) => p.tab === activeTab()), zoomed = mine.find((p) => p.zoomed)
+  const kept = shared(VIEW)
+  const visible = mine.filter((p) => (!zoomed || p.zoomed) && !(kept?.tab === p.tab && kept.shown === p.pane))
+  const candidates = [...visible.filter((p) => p.pane === f.pane), ...visible.filter((p) => p.pane !== f.pane)]
+  for (const pane of candidates) {
+    const chat = terminalChat(pane.terminal)
+    if (chat) return { ...chat, terminal: pane.terminal }
+  }
+  return null
 }
 
 export function here() {
@@ -75,6 +80,7 @@ export function track() {
   const f = focused()
   if (!f || checking()) return
   const kept = shared(VIEW)
+  if (kept?.shown === f.pane && !f.shown) { setShared(VIEW, null); return }
   const chat = chatInFront(), manager = chat && Object.entries(shared('factory.status')?.managers ?? {}).find(([, m]) => m.chat === chat)
   if (manager) {
     const [terminal, m] = manager, live = terminals().find((t) => t.address === terminal && t.state === 'live')
@@ -105,8 +111,8 @@ export function leave() {
 
 /** Shows an agent in the center: a sub-agent takes the place of the agent that started it. */
 export function showAgent(address, { terminal = false } = {}) {
-  const chat = !terminal && terminalChat(address)
-  if (chat) return run(`factory-status.home/chat/${chat.chat}`)
+  const chat = terminalChat(address)
+  if (!terminal && chat) return run(`factory-status.home/chat/${chat.chat}`)
   const all = terminals()
   let top = address
   const seen = new Set()
@@ -116,11 +122,17 @@ export function showAgent(address, { terminal = false } = {}) {
   }
   const pane = panes().find((p) => p.terminal === top)
   if (!pane) return run('terminal.peek', { terminal: address })
+  const topStrip = find(layout(), 'work-top'), height = chat && top === address ? 68 : 10
+  if (topStrip && topStrip.size?.px !== height) run('layout.resize', { id: 'work-top', px: height })
+  // Unzoom before focus can carry the zoom to the terminal and put it on show.
+  const zoomed = chat && top === address && panes().find((p) => p.tab === pane.tab && p.zoomed)
+  if (zoomed) run('pane.zoom', { pane: zoomed.pane })
   const space = spaces().find((s) => s.tabs.some((x) => x.id === pane.tab))
   if (space && !space.active) run('space.select', { id: space.id })
   run('tab.select', { id: pane.tab })
   run('pane.focus', { pane: pane.pane })
-  setShared(VIEW, null)
+  const sub = all.find((t) => t.address === address)
+  setShared(VIEW, top === address ? null : { tab: pane.tab, terminal: address, name: nameOf(sub), parent: sub?.parent ?? top, cwd: sub?.cwd, shown: pane.pane })
   run('terminal.show', top === address ? { pane: pane.pane } : { terminal: address, pane: pane.pane })
   if (find(layout(), 'main-stack') && centerShows() !== 'work') showTerminal()
 }

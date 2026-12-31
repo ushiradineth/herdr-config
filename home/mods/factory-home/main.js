@@ -151,6 +151,7 @@ export default class FactoryHome extends View {
     this.beginThread(cx);
     this.takeRequest(cx);
     cx.timer.every(100, (cx) => {
+      setShared("factory.home.running", { session: shared("factory.home.session"), pane: this.pane()?.pane ?? null, at: Date.now() });
       this.takeRequest(cx);
       this.syncLife(cx);
       this.syncThread(cx);
@@ -179,6 +180,7 @@ export default class FactoryHome extends View {
 
   close() {
     this.closed = true;
+    if (!checking()) setShared("factory.home.running", null);
     this.life.leave();
     this.life.input.release?.();
     for (const input of [...this.replies.values(), this.newIssue, ...[...this.cards.values()].flatMap((c) => c.inputs)]) input.release?.();
@@ -1026,7 +1028,10 @@ export default class FactoryHome extends View {
         let ready = false;
         if (pane && (!target.tab || pane.tab === target.tab)) {
           const zoomed = all.find((p) => p.tab === pane.tab && p.zoomed);
-          if (!target.terminal && !pane.zoomed && all.filter((p) => p.tab === pane.tab).length > 1) {
+          if (target.terminal) {
+            if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab || zoomed || centerShows() !== "work") showAgent(target.terminal, { terminal: true });
+            else ready = true;
+          } else if (!pane.zoomed && all.filter((p) => p.tab === pane.tab).length > 1) {
             // Prepare Home before selecting its tab, so the dashboard never flashes on the way back.
             if (Date.now() - state.lastZoom > 500) {
               run("pane.zoom", { pane: pane.pane });
@@ -1039,13 +1044,7 @@ export default class FactoryHome extends View {
             run("pane.focus", { pane: pane.pane });
             showTerminal();
           } else if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
-            if (target.terminal) showAgent(target.terminal, { terminal: true });
-            else run("pane.focus", { pane: pane.pane });
-          } else if (all.filter((p) => p.tab === pane.tab).length > 1 && (target.terminal ? Boolean(zoomed) : !pane.zoomed)) {
-            if (Date.now() - state.lastZoom > 500) {
-              run("pane.zoom", { pane: target.terminal ? zoomed.pane : pane.pane });
-              state.lastZoom = Date.now();
-            }
+            run("pane.focus", { pane: pane.pane });
           } else ready = true;
         }
         state.ready = ready ? state.ready + 1 : 0;
@@ -1369,6 +1368,7 @@ export default class FactoryHome extends View {
   }
 
   render(cx) {
+    if (this.closed) return div();
     const t = theme();
     const center = this.hasCenter();
     const open = this.page && this.projects && center ? this.shown() : null;
