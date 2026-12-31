@@ -524,8 +524,8 @@ export default class FactoryHome extends View {
         const picked = a.picks?.includes(o.id);
         return v_flex().id(`${id}-${q.id}-${o.id}`).w_full().min_w(0).px(9).py(7).gap(3).rounded(7).border_1().border_color(t.border).bg(picked ? t.selected : t.background)
           .when(!c.sending, (el) => el.cursor_pointer().hover((s) => s.bg(picked ? t.selected : t.hover)).on_click((_e, cx) => this.pickCard(c, q, o.id, cx)))
-          .child(h_flex().w_full().min_w(0).gap(7).child(div().flex_1().min_w(0).whitespace_normal().child(o.label))
-            .when(Boolean(picked), (el) => el.child(div().flex_none().child("✓"))))
+          .child(h_flex().w_full().min_w(0).gap(7).items_center().child(div().flex_1().min_w(0).whitespace_normal().child(o.label))
+            .child(div().flex_none().size(14).when(Boolean(picked), (el) => el.child(svg("mods/factory-home/accept.svg").size(14).flex_none()))))
           .when(Boolean(o.then), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim).child(o.then)))
           .when(Boolean(o.suggested), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Suggested")));
       }))
