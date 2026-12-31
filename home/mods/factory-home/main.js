@@ -13,6 +13,9 @@ const LAST = "factory.home.last";
 const DAY = 86400000;
 const HOUR = 3600000;
 const LEAD = "manager";
+// How a new message comes in: from this far below and clear, once its first frame is drawn.
+const RISE = 8, SETTLE = 30, ARRIVE = { duration: 200, easing: "ease-out" };
+const keyOf = (m) => `${m.pending ? "pending" : m.event ?? m.by}/${m.at}`;
 const managersOf = (project) => [{ id: LEAD, ...project.manager, title: project.manager.title ?? "Manager", question: project.question }, ...(project.managers ?? [])];
 const agentOf = (task) => (task.status === "review" ? task.reviewer : task.status === "working" ? task.terminal : null);
 const isStuck = (agent) => ["blocked", "error"].includes(agent?.status);
@@ -154,6 +157,7 @@ export default class FactoryHome extends View {
       this.takeRequest(cx);
       this.syncLife(cx);
       this.syncThread(cx);
+      this.forgetArrivals(cx);
       const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" && Boolean(this.page && this.projects) && this.hasCenter(), life: this.open === "life" && this.hasCenter() };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     });
@@ -310,10 +314,61 @@ export default class FactoryHome extends View {
     if (this.followEnd) this.toNewest(cx);
   }
 
-  syncLife(cx) {
-    const pane = this.pane();
+  // The Home page is in front of the person.
+  onScreen() {
     const find = (node) => node?.id === "main-stack" ? node : (node?.children ?? []).map(find).find(Boolean);
-    const visible = this.open === "life" && !this.navigation?.target.terminal && this.hasCenter() && pane?.tab === focused()?.tab && find(layout())?.active === "work";
+    return this.hasCenter() && this.pane()?.tab === focused()?.tab && find(layout())?.active === "work";
+  }
+
+  // The messages that came in while this conversation was in front of the person, each with whether it has reached
+  // its place. What was there when it opened is simply there. Memory only, and never what a message says.
+  arrivals(messages) {
+    if (!this.onScreen()) { this.shownThread = null; return new Map(); }
+    if (this.shownThread?.generation !== this.threadGeneration) this.shownThread = { generation: this.threadGeneration, keys: null, pending: [], latest: 0, arrived: new Map() };
+    const seen = this.shownThread, keys = messages.map(keyOf);
+    if (seen.keys) {
+      let sent = seen.pending.filter((key) => !keys.includes(key)).length; // pending ones that are sent ones now
+      messages.forEach((m, i) => {
+        if (seen.keys.has(keys[i]) || m.at < seen.latest) return; // shown already, or an older one
+        if (sent && m.by === "person" && !m.event && !m.pending) sent--;
+        else seen.arrived.set(keys[i], false);
+      });
+    }
+    seen.keys = new Set([...(seen.keys ?? []), ...keys]);
+    seen.pending = keys.filter((_key, i) => messages[i].pending);
+    for (const m of messages) if (!m.pending) seen.latest = Math.max(seen.latest, m.at);
+    return seen.arrived;
+  }
+
+  // The outer box keeps the row's place, so the move changes no layout and the scroll never sees it.
+  arriving(row, id, there) {
+    return v_flex().id(id).w_full().on_size_change((_size, cx) => this.land(cx))
+      .child(v_flex().id(`${id}-move`).w_full().relative().top(there ? 0 : RISE).opacity(there ? 1 : 0)
+        .transition("top", ARRIVE).transition("opacity", ARRIVE).child(row));
+  }
+
+  // A new row has been laid out below its place, so the next redraw has something to move from.
+  land(cx) {
+    const seen = this.shownThread;
+    if (!seen || seen.landing || ![...seen.arrived.values()].includes(false)) return;
+    seen.landing = true;
+    cx.timer.after(SETTLE, (cx) => {
+      seen.landing = false;
+      for (const key of seen.arrived.keys()) seen.arrived.set(key, true);
+      cx.notify();
+    });
+  }
+
+  // Once the page is left, what comes in is simply there on return. A row still on its way is redrawn in place.
+  forgetArrivals(cx) {
+    if (!this.shownThread || this.onScreen()) return;
+    const unfinished = [...this.shownThread.arrived.values()].includes(false);
+    this.shownThread = null;
+    if (unfinished) cx.notify();
+  }
+
+  syncLife(cx) {
+    const visible = this.open === "life" && !this.navigation?.target.terminal && this.onScreen();
     if (!visible) {
       if (this.life.active) { this.life.leave(); cx.notify(); }
       return;
@@ -1089,7 +1144,11 @@ export default class FactoryHome extends View {
     });
     const face = () => (privateChat ? svg("mods/factory-sidebar/life.svg").size(24).flex_none().text_color(t.muted) : x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
     const middle = () => h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
-    const rows = [], messageRows = new Map();
+    const rows = [], messageRows = new Map(), arrived = this.arrivals(all);
+    const put = (m, row, part = "") => {
+      const key = keyOf(m);
+      rows.push(arrived.has(key) ? this.arriving(row, `home-arrival-${this.threadGeneration}-${key}${part}`, arrived.get(key)) : row);
+    };
     const timeline = all.map((m, i) => ({ m, i, at: m.at }));
     if (!x.manager && x.id !== "jiyu" && !privateChat) {
       timeline.push(...this.issueWork(t, x));
@@ -1098,13 +1157,13 @@ export default class FactoryHome extends View {
     timeline.forEach(({ m, i, rows: work }, n) => {
       if (work) { rows.push(...work); return; }
       if (m.event) {
-        rows.push(middle().child(this.dot(t, { accepted: t.done, done: t.done, started: t.working, resumed: t.done }[m.event] ?? t.dim))
+        put(m, middle().child(this.dot(t, { accepted: t.done, done: t.done, started: t.working, resumed: t.done }[m.event] ?? t.dim))
           .child({ accepted: `${me} accepted this`, handed: `Jiyu gave this to ${x.project}`, started: `${x.project} started`, done: `${me} is done with this`, hold: `${me} put this on hold`, resumed: `${me} resumed this`, yours: `Jiyu left this to ${me}` }[m.event] ?? m.event)
           .child(div().text_size(11).text_color(t.dim).child(sentAt(m.at))));
         return;
       }
       const pause = (a, b) => b.at - a.at > 10 * 60000, late = i === 0 || pause(all[i - 1], m);
-      if (late) rows.push(middle().text_size(11).text_color(t.dim).child(sentAt(m.at)));
+      if (late) put(m, middle().text_size(11).text_color(t.dim).child(sentAt(m.at)), "-time");
       const mine = m.by === "person", first = late || side(timeline[n - 1]?.m) !== m.by, last = side(timeline[n + 1]?.m) !== m.by || pause(m, all[i + 1]);
       messageRows.set(m.at, rows.length);
       const inline = !privateChat && Boolean(m.text.match(PASTED)), said = privateChat ? m.text : m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = privateChat ? [] : m.text.split("\n").filter(isPicture).map((line) => line.trimStart());
@@ -1123,7 +1182,7 @@ export default class FactoryHome extends View {
       const action = div().w(36).flex_none().when(canReply && this.hoveredMessage === id, (el) => el.child(div().id(`${id}-reply`).text_size(11).text_color(t.dim).cursor_pointer()
         .on_click((_e, cx) => { this.setReplyTarget(x.id, m, cx); this.replies.get(x.id).focus(); }).child("Reply")));
       const content = h_flex().when(!mine, (el) => el.flex_1()).min_w(0).max_w(720).gap(4).items_center().children(mine ? [action, bubble] : [bubble, action]);
-      rows.push((mine ? h_flex().w_full().mt(first ? 6 : 0).pl(24).justify_end().child(content)
+      put(m, (mine ? h_flex().w_full().mt(first ? 6 : 0).pl(24).justify_end().child(content)
         : h_flex().w_full().mt(first ? 6 : 0).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(content))
         .id(id).on_hover((over, cx) => { this.hoveredMessage = over ? id : this.hoveredMessage === id ? null : this.hoveredMessage; cx.notify(); }));
     });
