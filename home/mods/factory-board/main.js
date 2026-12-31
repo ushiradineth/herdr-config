@@ -5,7 +5,7 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, Scrollbar, TextareaState, Textarea, TextView } from "gpui-base";
-import { checking, closeOverlay, exec, hc, home, nextCommand, notify, props, readTextFile, run, setBadge, setShared, settings, shared, terminals, theme, watchFolder } from "herdr";
+import { checking, closeOverlay, exec, home, nextCommand, notify, props, readTextFile, run, setBadge, setShared, settings, shared, terminals, theme, watchFolder } from "herdr";
 import { view, showAgent, showTerminal } from "./where.js";
 
 const MONO = "Geist Mono";
@@ -154,11 +154,13 @@ export default class FactoryBoard extends View {
     this.sending = true;
     this.error = "";
     cx.spawn(async (cx) => {
-      const r = await hc(["send", to.terminal, "--", text]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      const r = await this.factory(["tell", "--project", project.project, "--manager", to.id, "--", text]).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
       this.sending = false;
       if (r.code === 0) {
         this.message.set_value("");
-        notify({ title: `Sent to ${project.project}'s ${to.title}`, level: "success", timeout: 2000 });
+        const stored = r.stdout.trim().startsWith("Stored");
+        const title = stored ? `${project.project}'s ${to.title} gets it when it can` : `Sent to ${project.project}'s ${to.title}`;
+        notify({ title, level: "success", timeout: 2000 });
       } else this.error = (r.stderr || r.stdout || "Couldn't reach the manager.").trim();
       cx.notify();
     });
