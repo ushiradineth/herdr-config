@@ -13,9 +13,11 @@ const LAST = "factory.home.last";
 const DAY = 86400000;
 const HOUR = 3600000;
 const LEAD = "manager";
-// How a new message comes in: from this far below and clear, once its first frame is drawn.
-const RISE = 8, SETTLE = 30, ARRIVE = { duration: 200, easing: "ease-out" };
-const keyOf = (m) => `${m.pending ? "pending" : m.event ?? m.by}/${m.at}`;
+// How a new message comes in: from this far below and clear, once its first frame is drawn. OVERDUE is for a row
+// whose size is never reported: the 100 ms tick starts it, so such a row is in place after 300 ms at the latest.
+const RISE = 8, SETTLE = 30, OVERDUE = 200, ARRIVE = { duration: 200, easing: "ease-out" };
+// A card is rewritten with a new time when it is raised again; it is still the same card.
+const keyOf = (m) => (m.card ? `card/${m.card}` : `${m.pending ? "pending" : m.event ?? m.by}/${m.at}`);
 const managersOf = (project) => [{ id: LEAD, ...project.manager, title: project.manager.title ?? "Manager", question: project.question }, ...(project.managers ?? [])];
 const agentOf = (task) => (task.status === "review" ? task.reviewer : task.status === "working" ? task.terminal : null);
 const isStuck = (agent) => ["blocked", "error"].includes(agent?.status);
@@ -157,7 +159,7 @@ export default class FactoryHome extends View {
       this.takeRequest(cx);
       this.syncLife(cx);
       this.syncThread(cx);
-      this.forgetArrivals(cx);
+      this.watchArrivals(cx);
       const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" && Boolean(this.page && this.projects) && this.hasCenter(), life: this.open === "life" && this.hasCenter() };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     });
@@ -324,7 +326,7 @@ export default class FactoryHome extends View {
   // its place. What was there when it opened is simply there. Memory only, and never what a message says.
   arrivals(messages) {
     if (!this.onScreen()) { this.shownThread = null; return new Map(); }
-    if (this.shownThread?.generation !== this.threadGeneration) this.shownThread = { generation: this.threadGeneration, keys: null, pending: [], latest: 0, arrived: new Map() };
+    if (this.shownThread?.generation !== this.threadGeneration) this.shownThread = { generation: this.threadGeneration, keys: null, pending: [], latest: 0, arrived: new Map(), timed: new Set() };
     const seen = this.shownThread, keys = messages.map(keyOf);
     if (seen.keys) {
       let sent = seen.pending.filter((key) => !keys.includes(key)).length; // pending ones that are sent ones now
@@ -341,8 +343,8 @@ export default class FactoryHome extends View {
   }
 
   // The outer box keeps the row's place, so the move changes no layout and the scroll never sees it.
-  arriving(row, id, there) {
-    return v_flex().id(id).w_full().on_size_change((_size, cx) => this.land(cx))
+  arriving(row, id, there, measured) {
+    return v_flex().id(id).w_full().on_size_change((size, cx) => { this.land(cx); measured(size, cx); })
       .child(v_flex().id(`${id}-move`).w_full().relative().top(there ? 0 : RISE).opacity(there ? 1 : 0)
         .transition("top", ARRIVE).transition("opacity", ARRIVE).child(row));
   }
@@ -354,17 +356,33 @@ export default class FactoryHome extends View {
     seen.landing = true;
     cx.timer.after(SETTLE, (cx) => {
       seen.landing = false;
-      for (const key of seen.arrived.keys()) seen.arrived.set(key, true);
-      cx.notify();
+      this.settleRows(seen, [...seen.arrived.keys()], cx);
     });
   }
 
-  // Once the page is left, what comes in is simply there on return. A row still on its way is redrawn in place.
-  forgetArrivals(cx) {
-    if (!this.shownThread || this.onScreen()) return;
-    const unfinished = [...this.shownThread.arrived.values()].includes(false);
-    this.shownThread = null;
-    if (unfinished) cx.notify();
+  // Puts those still on their way in place, with one redraw.
+  settleRows(seen, keys, cx) {
+    const waiting = keys.filter((key) => !seen.arrived.get(key));
+    if (!waiting.length) return;
+    for (const key of waiting) seen.arrived.set(key, true);
+    cx.notify();
+  }
+
+  // Once the page is left, what comes in is simply there on return, and a row still on its way is redrawn in place.
+  // Nothing may stay clear, so each row on its way also gets one timer in case its size is never reported.
+  watchArrivals(cx) {
+    const seen = this.shownThread;
+    if (!seen) return;
+    const waiting = [...seen.arrived].filter(([, there]) => !there).map(([key]) => key);
+    if (!this.onScreen()) {
+      this.shownThread = null;
+      if (waiting.length) cx.notify();
+      return;
+    }
+    const untimed = waiting.filter((key) => !seen.timed.has(key));
+    if (!untimed.length) return;
+    for (const key of untimed) seen.timed.add(key);
+    cx.timer.after(OVERDUE, (cx) => this.settleRows(seen, untimed, cx));
   }
 
   syncLife(cx) {
@@ -1131,7 +1149,7 @@ export default class FactoryHome extends View {
 
   // Like a chat: Jiyu on the left, the person on the right, what happened in between. Messages in a row from one side
   // sit together, with Jiyu's picture at the last. The time shows where the talk picks up again.
-  conversationRows(t, x) {
+  conversationRows(t, x, measured, boxes) {
     const privateChat = x.id === "life";
     const me = home().split("/").filter(Boolean).pop() ?? "You", messages = x.manager || x.id === "jiyu" || privateChat ? x.thread : [x, ...x.thread];
     const transcripts = messages.filter((m) => m.questions && m.answers).map((m) => ({ pattern: this.cardReplyPattern(m), at: m.answeredAt }));
@@ -1147,7 +1165,8 @@ export default class FactoryHome extends View {
     const rows = [], messageRows = new Map(), arrived = this.arrivals(all);
     const put = (m, row, part = "") => {
       const key = keyOf(m);
-      rows.push(arrived.has(key) ? this.arriving(row, `home-arrival-${this.threadGeneration}-${key}${part}`, arrived.get(key)) : row);
+      if (arrived.has(key)) boxes.add(row = this.arriving(row, `home-arrival-${this.threadGeneration}-${key}${part}`, arrived.get(key), measured));
+      rows.push(row);
     };
     const timeline = all.map((m, i) => ({ m, i, at: m.at }));
     if (!x.manager && x.id !== "jiyu" && !privateChat) {
@@ -1193,14 +1212,17 @@ export default class FactoryHome extends View {
   }
 
   conversation(t, x) {
-    const rows = this.conversationRows(t, x), generation = this.threadGeneration;
+    const generation = this.threadGeneration, boxes = new Set(); // of rows that came in
     const measured = (_size, cx) => this.threadLayout(x.id, generation, rows.length, cx);
+    const rows = this.conversationRows(t, x, measured, boxes);
     return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).opacity(this.threadReady ? 1 : 0).overflow_y_scroll().track_scroll(this.thread)
       .on_size_change(measured).on_scroll_wheel((_e, cx) => this.scrollThread(cx))
-      .children(rows.map((row, i) => i === rows.length - 1
+      // A box of a new row is never put in the tail's: its path must not change as rows follow it or go.
+      .children(rows.map((row, i) => i === rows.length - 1 && !boxes.has(row)
         ? div().id(`home-tail-${x.id}-${generation}-${rows.length}`).w_full().flex_none().on_size_change(measured).child(row)
         : row.flex_none()))
-      .child(div().h(1).w_full().flex_none());
+      // New with each count, so the end is measured when the last row has no tail box of its own.
+      .child(div().id(`home-end-${x.id}-${generation}-${rows.length}`).h(1).w_full().flex_none().on_size_change(measured));
   }
 
   issueWork(t, x) {
