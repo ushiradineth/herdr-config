@@ -8,7 +8,7 @@ import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFil
 import { here, track, docs, closeDoc, showTerminal, leave } from "./where.js";
 import { prButton } from "./lib/remote.js";
 import { ACCENTS, withAccent } from "./lib/accent.js";
-import { noted, restore, shownTab, stillThere } from "./history.js";
+import { chosen, elsewhere, leftAt, noted, restore, shownTab, stillThere } from "./history.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
 
@@ -94,15 +94,20 @@ export default class FactoryStatus extends View {
   }
 
   // Home shows the chat or issue named, else what was open there last. Starts Jiyu if needed.
-  openHome(id = null) {
+  // `left` is where a close left the person: Home then comes only if they stay there during the start.
+  openHome(id = null, left = null) {
     const jiyu = shared("factory.status")?.jiyu?.terminal;
     if (this.showHome(jiyu, id)) return;
+    this.wanted = { id, left }; // the latest asking counts
     if (this.startingJiyu) return;
     this.startingJiyu = true;
     exec(`${home()}/.local/bin/factory`, ["jiyu", "--background"], { timeout: 120000 })
       .then(async (r) => {
         if (r.code !== 0) throw new Error(r.stderr || r.stdout);
         const started = JSON.parse(await readTextFile(`${home()}/.local/state/factory/jiyu.json`));
+        const { id, left } = this.wanted;
+        const onJiyu = () => shownTab() === panes().find((p) => p.terminal === started?.terminal)?.tab;
+        if (left && (left.gone || elsewhere(left)) && !onJiyu()) return;
         if (!this.showHome(started?.terminal, id)) throw new Error("Jiyu's Home pane is unavailable.");
       })
       .catch((e) => notify({ title: "Couldn't start Jiyu", body: String(e?.message ?? e).trim().slice(0, 200), level: "warning" }))
@@ -126,14 +131,16 @@ export default class FactoryStatus extends View {
   }
 
   // Keeps the history of what is on show. Once the tab on show is gone, however it was closed, goes
-  // back instead and returns true.
+  // back and returns true, unless the person has already picked something else.
   follow() {
     const last = this.history.at(-1);
-    if (last && !stillThere([last]).length) {
+    if (last && !stillThere([last]).length && !chosen(last)) {
       this.goBack();
       return true;
     }
     this.history = noted(this.history);
+    const left = this.wanted?.left;
+    if (left && elsewhere(left)) left.gone = true;
     return false;
   }
 
@@ -141,7 +148,7 @@ export default class FactoryStatus extends View {
   goBack(closing) {
     this.history = stillThere(this.history, closing);
     const to = this.history.at(-1);
-    if (!to) return this.openHome();
+    if (!to) return this.openHome(null, leftAt());
     restore(to);
     // This change of tab is ours: the center must not answer it as the person's.
     this.tab = to.tab;
