@@ -29,6 +29,14 @@ export function lifeTerminals() {
     && (x.argv?.[0] === lifeCommand() || (folders.get(x.address) ?? x.foreground?.cwd) === lifeFolder()));
 }
 
+export function isLifeChat(terminal) {
+  const argv = terminal.argv?.[0] === lifeCommand() ? terminal.argv : terminal.foreground?.argv;
+  if (!argv?.length) return false;
+  const program = argv[0].split("/").pop();
+  if (program === "life") return argv.length === 1 || argv.length === 2 && argv[1] === "--continue";
+  return program === "claude" && !argv.slice(1).some((arg) => ["auth", "login", "setup", "check"].includes(arg));
+}
+
 const newId = (prefix) => prefix + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
 
 async function terminal(address) {
@@ -36,7 +44,7 @@ async function terminal(address) {
   return r.code === 0 ? JSON.parse(r.stdout) : null;
 }
 
-// Starts `life` in a tab of Jiyu's space, or of its own, and shows it.
+// Starts `life` in a tab of Jiyu's space, or of its own, then opens the requested view.
 async function start(cx, show, args) {
   const jiyu = shared("factory.status")?.jiyu?.space;
   const own = !spaces().some((s) => s.id === jiyu);
@@ -56,7 +64,7 @@ async function start(cx, show, args) {
     run("tab.rename", { id: tab, name: "Life" });
     if (own) run("space.rename", { id: spaces().find((s) => s.tabs.some((x) => x.id === tab)).id, name: "Life" });
   }
-  show(address);
+  show(address, args.length === 0 || args[0] === "--continue");
   return address;
 }
 
@@ -76,16 +84,16 @@ function refused(said) {
   const step = Object.entries(REMEDIES).find(([sentence]) => said.endsWith(sentence))?.[1] ?? null;
   offered = step;
   openOverlay({ mod: "confirm", kind: "dialog", width: 380, height: 170, props: {
-    title: step ? `Run life ${step}?` : "Life", detail: said,
+    title: step ? `Run life ${step}?` : "Life", detail: step ? `Life needs ${step}.` : "Life couldn’t start.",
     command: { name: `factory-sidebar.life-${step ?? "seen"}` },
   } });
 }
 
-/** Goes to Life, starting it when it isn't running. `show` puts a terminal on screen. */
+/** Goes to Life, starting it when absent. `show` selects its chat or its setup/login terminal. */
 export async function openLife(cx, show, args = ["--continue"]) {
   if (opening) return;
   const running = lifeTerminals()[0];
-  if (running) return show(running.address);
+  if (running) return show(running.address, isLifeChat(running));
   opening = true;
   try {
     let address;
@@ -98,10 +106,10 @@ export async function openLife(cx, show, args = ["--continue"]) {
     // Closed by the person, or quit: nothing to say.
     if (end?.reason !== "exited" || !end.exit_code) return;
     ended.add(address);
+    // Once Claude has reported status, an exit belongs to the session, not the launcher.
+    if (end.reported && (args.length === 0 || args[0] === "--continue")) return;
     const said = (await hc(["read", address])).stdout.trim().split("\n").pop();
     const fresh = args[0] === "--continue" && said.includes(NOTHING_TO_CONTINUE);
-    // A chat that reported its status got past the launcher, so this is no refusal.
-    if (!fresh && end.reported && (args.length === 0 || args[0] === "--continue")) return;
     await hc(["rm", address]);
     if (fresh) return openLife(cx, show, []);
     refused(said);

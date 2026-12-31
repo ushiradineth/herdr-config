@@ -71,6 +71,7 @@ export default class FactoryStatus extends View {
           if (command === "files" || command === "changes") this.togglePanel(command);
           if (command === "terminal") this.openTerminal();
           if (command === "home") this.openHome();
+          if (command === "life") this.openHome("life");
           if (command.startsWith("home/issue/")) this.openHome(Number(command.slice(11)));
           if (command.startsWith("home/chat/")) this.openHome(command.slice(10));
           if (command === "factory") {
