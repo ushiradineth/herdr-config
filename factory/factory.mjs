@@ -234,7 +234,7 @@ function answerCard(card, file) {
       toJiyu(issue);
       issue.thread.push({ by: "person", text, at: Date.now() });
       if (issue.status === "review") issue.status = "jiyu";
-      Object.assign(issue, { needs: false, ready: false });
+      Object.assign(issue, { asks: false, ready: false });
     } else {
       const reply = { by: "person", text, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
       home.chat = [...home.chat, reply].slice(-200);
@@ -1562,10 +1562,19 @@ const homeFile = () => path.join(STATE, "home.json");
 function loadHome() {
   let saved = {};
   try { saved = JSON.parse(fs.readFileSync(homeFile(), "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; }
-  return { briefing: null, issues: [], chat: [], mail: [], news: [], lessons: [], sections: Object.keys(SECTIONS), titles: {}, seen: null, picture: null, ...saved };
+  const home = { briefing: null, issues: [], chat: [], mail: [], news: [], lessons: [], sections: Object.keys(SECTIONS), titles: {}, seen: null, picture: null, ...saved };
+  for (const issue of home.issues) {
+    if (!Object.hasOwn(issue, "asks")) issue.asks = Boolean(issue.needs && !issue.ready && !openCards(issue.thread).length);
+    delete issue.needsFrom;
+  }
+  return home;
+}
+function updateIssueNeeds(issue) {
+  issue.needs = Boolean(issue.asks || issue.ready || openCards(issue.thread).length);
 }
 const changeHome = (fn) => withLock("", () => {
   const state = loadHome(), result = fn(state), tmp = `${homeFile()}.${process.pid}`;
+  for (const issue of state.issues) updateIssueNeeds(issue);
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
   fs.renameSync(tmp, homeFile());
   return result;
@@ -1675,12 +1684,6 @@ const write = (issue, by, words, values = {}) => {
   issue.thread.push(message);
   return message;
 };
-function needsSource(issue) {
-  if (Object.hasOwn(issue, "needsFrom")) return issue.needsFrom;
-  const sincePerson = issue.thread.slice(issue.thread.findLastIndex((m) => m.by === "person" && !m.event) + 1);
-  const questions = sincePerson.filter((m) => m.questions);
-  return questions.length === 1 ? questions[0].card : null;
-}
 // Pictures the person pasted on Home. They go when their issue is put away.
 const IMAGES = path.join(STATE, "images");
 // So do those no issue shows that never got sent, after a day.
@@ -1701,7 +1704,7 @@ const leave = (home, issue) => { if (home.on === issue.id) home.on = null; };
 const happened = (issue, event, by = "person") => { issue.thread.push({ by, event, at: Date.now() }); };
 const complete = (home, issue, summary, inbox = null) => {
   if (issue.hold) refuse(`Issue ${issue.id} is on hold.`);
-  Object.assign(issue, { status: "complete", summary, needs: false, ready: false, inbox });
+  Object.assign(issue, { status: "complete", summary, asks: false, ready: false, inbox });
   closeCards(issue.thread);
   closeIssueCards(issue.id);
   leave(home, issue);
@@ -1809,18 +1812,19 @@ const HOME = {
   brief: (home, words, { none }) => { home.briefing = none ? null : { text: short(words.join(" "), 600, "A briefing"), at: Date.now() }; },
   issue: (home, words, { due }) => {
     const id = Math.max(0, ...home.issues.map((x) => x.id)) + 1, by = isJiyu() ? "jiyu" : "person", text = short(words.join(" "), by === "person" ? 5000 : 600, "An issue");
-    const issue = { id, text, by, status: "jiyu", thread: [], needs: false, project: null, summary: null, at: Date.now(), ...(due ? dueDate(due) : { due: null, timed: false }) };
+    const issue = { id, text, by, status: "jiyu", thread: [], asks: false, project: null, summary: null, at: Date.now(), ...(due ? dueDate(due) : { due: null, timed: false }) };
     home.issues.push(issue);
     if (by === "person") { toJiyu(issue, 0); return { ring: true }; }
     return `Issue ${id} added.`;
   },
   propose: (home, [id, ...words], values) => {
-    const { project, title } = values;
+    const { project, title, needs } = values;
     const issue = issueOf(home, id, "jiyu", "review");
     const name = title === undefined ? undefined : shortTitle(title);
     if (project) load(project);
     expectRead(issue);
-    write(issue, "jiyu", words, values);
+    const message = write(issue, "jiyu", words, values);
+    if (needs) issue.asks = !message.card;
     if (name !== undefined) issue.title = name;
     leave(home, issue);
     Object.assign(issue, { project: project ?? issue.project, status: "review" });
@@ -1838,7 +1842,8 @@ const HOME = {
       if ((needs || ready) && !["waiting", "handed", ...(needs ? ["complete"] : [])].includes(issue.status)) refuse("--needs and --ready are for an accepted issue. Before that: home propose.");
       const message = write(issue, "jiyu", words, values);
       if (name !== undefined) issue.title = name;
-      if (needs || ready) Object.assign(issue, { needs: true, ready: ready ? message.text : false, needsFrom: message.card ?? message.at });
+      if (needs && !message.card) issue.asks = true;
+      if (needs || ready) issue.ready = ready ? message.text : false;
       leave(home, issue);
       return;
     }
@@ -1846,8 +1851,7 @@ const HOME = {
     write(issue, "person", words, values);
     if (name !== undefined) issue.title = name;
     if (issue.status === "review") issue.status = "jiyu";
-    if (!openCards(issue.thread).length) issue.needs = false;
-    issue.ready = false;
+    Object.assign(issue, { asks: false, ready: false });
     return { ring: true, now: issue.urgent };
   },
   accept: (home, [id]) => {
@@ -2950,9 +2954,7 @@ commands.withdraw = ({ values, positionals: words }) => {
     if (values.project || values.manager) refuse("Use: factory withdraw <card>.");
     changeHome((home) => {
       const messages = [...home.chat, ...home.issues.flatMap((i) => i.thread)].filter((m) => m.by === "jiyu");
-      const card = cardForWithdrawal(messages, prefix), issue = home.issues.find((i) => i.thread.includes(card));
-      closeCards([card]);
-      if (issue && needsSource(issue) === card.card) issue.needs = false;
+      closeCards([cardForWithdrawal(messages, prefix)]);
     });
   } else {
     const project = currentProject(values.project);
