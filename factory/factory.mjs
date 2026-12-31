@@ -143,6 +143,16 @@ function questionMessage(words, values, max, what = "A message") {
   const questions = checkedQuestions(values.questions);
   return { text: [intro, questionLines(questions)].filter(Boolean).join("\n"), introduction: intro, questions, card: randomUUID() };
 }
+const openCards = (messages) => [...new Map(messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).map((m) => [m.card, m])).values()];
+const cardNotice = (messages) => {
+  const cards = openCards(messages).filter((m) => m.with !== "jiyu");
+  return cards.length ? `\n\n${cards.map((m) => `Your card is still open. If this answers it: ${SELF} withdraw ${m.card}${m.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}`).join("\n")}` : "";
+};
+function cardForWithdrawal(messages, prefix) {
+  const matches = openCards(messages).filter((m) => m.card.startsWith(prefix));
+  if (matches.length !== 1) refuse(matches.length ? "Several of your open cards match. Pass a longer card id." : "No matching open card of yours.");
+  return matches[0];
+}
 const closeCards = (messages) => { for (const m of messages) if (m?.card && !m.closedAt && !m.answeredAt) m.closedAt = Date.now(); };
 const projectMessages = (s, id) => [...(s.chat ?? []).filter((m) => m.manager === id), (id === LEAD ? s : managerRef(s, id)).question].filter(Boolean);
 function answerSet(message, file) {
@@ -224,7 +234,7 @@ function answerCard(card, file) {
       toJiyu(issue);
       issue.thread.push({ by: "person", text, at: Date.now() });
       if (issue.status === "review") issue.status = "jiyu";
-      Object.assign(issue, { needs: false, ready: false });
+      Object.assign(issue, { asks: false, ready: false });
     } else {
       const reply = { by: "person", text, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
       home.chat = [...home.chat, reply].slice(-200);
@@ -1562,10 +1572,19 @@ const homeFile = () => path.join(STATE, "home.json");
 function loadHome() {
   let saved = {};
   try { saved = JSON.parse(fs.readFileSync(homeFile(), "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; }
-  return { briefing: null, issues: [], chat: [], mail: [], news: [], lessons: [], sections: Object.keys(SECTIONS), titles: {}, seen: null, picture: null, ...saved };
+  const home = { briefing: null, issues: [], chat: [], mail: [], news: [], lessons: [], sections: Object.keys(SECTIONS), titles: {}, seen: null, picture: null, ...saved };
+  for (const issue of home.issues) {
+    if (!Object.hasOwn(issue, "asks")) issue.asks = Boolean(issue.needs && !issue.ready && !openCards(issue.thread).length);
+    delete issue.needsFrom;
+  }
+  return home;
+}
+function updateIssueNeeds(issue) {
+  issue.needs = Boolean(issue.asks || issue.ready || openCards(issue.thread).length);
 }
 const changeHome = (fn) => withLock("", () => {
   const state = loadHome(), result = fn(state), tmp = `${homeFile()}.${process.pid}`;
+  for (const issue of state.issues) updateIssueNeeds(issue);
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
   fs.renameSync(tmp, homeFile());
   return result;
@@ -1603,7 +1622,7 @@ function sendNews(terminal, person = true) {
     return home.mail.splice(0);
   });
   if (mail) {
-    const text = `${NEWS} the person writes:\n${mail.map(personText).join("\n\n")}\n\nAnswer them there: ${SELF} home say "..."`;
+    const text = `${NEWS} the person writes:\n${mail.map(personText).join("\n\n")}${cardNotice(loadHome().chat)}\n\nAnswer them there: ${SELF} home say "..."`;
     let sent = false;
     try {
       // Empty is explicit: removing it lets hc fall back to the calling process.
@@ -1808,10 +1827,10 @@ function issueOf(home, id, ...allowed) {
   return issue;
 }
 const write = (issue, by, words, values = {}) => {
-  const message = questionMessage(words, values, by === "person" ? 5000 : 1000);
-  if (message.card || by === "person") closeCards(issue.thread);
-  issue.thread.push({ by, ...message, ...replyTo([issue, ...issue.thread], values.to), at: Date.now() });
-  return message.text;
+  const message = { by, ...questionMessage(words, values, by === "person" ? 5000 : 1000), ...replyTo([issue, ...issue.thread], values.to), at: Date.now() };
+  if (message.card) closeCards(issue.thread);
+  issue.thread.push(message);
+  return message;
 };
 // Pictures the person pasted on Home. They go when their issue is put away.
 const IMAGES = path.join(STATE, "images");
@@ -1833,7 +1852,7 @@ const leave = (home, issue) => { if (home.on === issue.id) home.on = null; };
 const happened = (issue, event, by = "person") => { issue.thread.push({ by, event, at: Date.now() }); };
 const complete = (home, issue, summary, inbox = null) => {
   if (issue.hold) refuse(`Issue ${issue.id} is on hold.`);
-  Object.assign(issue, { status: "complete", summary, needs: false, ready: false, inbox });
+  Object.assign(issue, { status: "complete", summary, asks: false, ready: false, inbox });
   closeCards(issue.thread);
   closeIssueCards(issue.id);
   leave(home, issue);
@@ -1931,7 +1950,7 @@ const HOME = {
   say: (home, words, values) => {
     const by = isJiyu() ? "jiyu" : "person";
     const content = { ...questionMessage(words, values, by === "jiyu" ? 2000 : 5000), ...replyTo(home.chat, values.to) };
-    if (content.card || by === "person") closeCards(home.chat);
+    if (content.card) closeCards(home.chat);
     const message = { by, ...content, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
     home.chat = [...home.chat, message].slice(-200);
     if (by === "person") { home.mail.push(message); return { ring: true }; }
@@ -1940,18 +1959,19 @@ const HOME = {
   brief: (home, words, { none }) => { home.briefing = none ? null : { text: short(words.join(" "), 600, "A briefing"), at: Date.now() }; },
   issue: (home, words, { due }) => {
     const id = Math.max(0, ...home.issues.map((x) => x.id)) + 1, by = isJiyu() ? "jiyu" : "person", text = short(words.join(" "), by === "person" ? 5000 : 600, "An issue");
-    const issue = { id, text, by, status: "jiyu", thread: [], needs: false, project: null, summary: null, at: Date.now(), ...(due ? dueDate(due) : { due: null, timed: false }) };
+    const issue = { id, text, by, status: "jiyu", thread: [], asks: false, project: null, summary: null, at: Date.now(), ...(due ? dueDate(due) : { due: null, timed: false }) };
     home.issues.push(issue);
     if (by === "person") { toJiyu(issue, 0); return { ring: true }; }
     return `Issue ${id} added.`;
   },
   propose: (home, [id, ...words], values) => {
-    const { project, title } = values;
+    const { project, title, needs } = values;
     const issue = issueOf(home, id, "jiyu", "review");
     const name = title === undefined ? undefined : shortTitle(title);
     if (project) load(project);
     expectRead(issue);
-    write(issue, "jiyu", words, values);
+    const message = write(issue, "jiyu", words, values);
+    if (needs) issue.asks = !message.card;
     if (name !== undefined) issue.title = name;
     leave(home, issue);
     Object.assign(issue, { project: project ?? issue.project, status: "review" });
@@ -1967,9 +1987,10 @@ const HOME = {
       expectRead(issue);
       if (needs && ready) refuse("Pass --needs for a question or --ready for something to try, not both.");
       if ((needs || ready) && !["waiting", "handed", ...(needs ? ["complete"] : [])].includes(issue.status)) refuse("--needs and --ready are for an accepted issue. Before that: home propose.");
-      const text = write(issue, "jiyu", words, values);
+      const message = write(issue, "jiyu", words, values);
       if (name !== undefined) issue.title = name;
-      if (needs || ready) Object.assign(issue, { needs: true, ready: ready ? text : false });
+      if (needs && !message.card) issue.asks = true;
+      if (needs || ready) issue.ready = ready ? message.text : false;
       leave(home, issue);
       return;
     }
@@ -1977,7 +1998,7 @@ const HOME = {
     write(issue, "person", words, values);
     if (name !== undefined) issue.title = name;
     if (issue.status === "review") issue.status = "jiyu";
-    Object.assign(issue, { needs: false, ready: false });
+    Object.assign(issue, { asks: false, ready: false });
     return { ring: true, now: issue.urgent };
   },
   accept: (home, [id]) => {
@@ -2006,7 +2027,7 @@ const HOME = {
       : ["jiyu", "review"].includes(issue.status) ? `Look into it, then: ${SELF} home propose ${id} "<your thoughts, concerns and plan>" [--project p]. Hand nothing over before they accept.`
         : issue.status === "handed" ? `${holders.map((h) => `${h.name} has it. Pass on what it needs: ${h.tell}.`).join("\n")} Answer: ${SELF} home reply ${id} "..."`
           : `Accepted. Hand it over: ${SELF} home hand ${id} --project ${issue.project ?? "<p>"} "<goal, reasons, limits>". Or do it yourself and: ${SELF} home complete ${id} "<what happened>". Answer: ${SELF} home reply ${id} "..."`;
-    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}` : "Nothing new from the person."}\n\n${next}`, ring: true };
+    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
   },
   // The person wants this one before the others.
   urgent: (home, [id]) => {
@@ -2259,11 +2280,11 @@ function lookupCaller(until) {
 
 function checksCaller(command, args) {
   if (command === "home") return [...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer"].includes(args.positionals[0]);
-  return ["chat", "allow", "deny", "answer", "tell", "send", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
+  return ["withdraw", "chat", "allow", "deny", "answer", "tell", "send", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
 }
 function enforceCaller(command, args, found, claimed) {
   if (found.name === "unknown") refuseCaller("Can't tell who is calling. Run it from its own terminal.");
-  if (found.name !== "person" && ["tell", "send", "raise", "take", "report", "ask", "answer", "verdict"].includes(command) && claimed.name !== found.name) refuseCaller("An agent must call from its own terminal. Nothing changed.");
+  if (found.name !== "person" && ["withdraw", "tell", "send", "raise", "take", "report", "ask", "answer", "verdict"].includes(command) && claimed.name !== found.name) refuseCaller("An agent must call from its own terminal. Nothing changed.");
   // Existing command helpers keep their form; only checked commands use the detected terminal.
   if (found.terminal && found.name !== "person") process.env.HC_TERMINAL_ID = found.terminal;
   else delete process.env.HC_TERMINAL_ID;
@@ -2499,12 +2520,11 @@ commands.chat = ({ values, positionals: words }) => {
   const sent = post(project, id, (s) => {
     content = { text, ...replyTo((s.chat ?? []).filter((m) => m.manager === id), values.to) };
     const manager = managerRef(s, id), holder = id === LEAD ? s : manager, open = holder.question;
-    const answers = open && open.with !== "jiyu";
+    const answers = open && !open.card && open.with !== "jiyu";
     asked = answers ? open : null;
-    closeCards(projectMessages(s, id).filter((m) => m.with !== "jiyu"));
     chatted(s, id, "person", text, Date.now(), content);
     if (answers) holder.question = null;
-    return fromPerson(`${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${personText(content)}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`);
+    return fromPerson(`${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${personText(content)}${cardNotice(projectMessages(s, id))}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`);
   });
   alsoJiyu(`The person ${asked ? `answered ${project}'s ${titleOf(manager)}, who asked: ${agentText(asked)}\nTheir answer` : `wrote to ${project}'s ${titleOf(manager)}`}: ${personText(content)}`);
   say(sent.delivered ? "Sent." : sent.text);
@@ -3080,6 +3100,31 @@ commands.ask = ({ values, positionals: words }) => {
   say(`${sent ? "Jiyu has it. Jiyu answers for the person where they have already decided, and passes the rest on to them." : "Shown on the board."} End your turn now; the answer arrives as your next message.`);
 };
 
+commands.withdraw = ({ values, positionals: words }) => {
+  const found = processCaller();
+  if (!isJiyu() && found.role !== "manager") refuseCaller("Only the card's owner may withdraw it.");
+  if (words.length !== 1 || words[0].length < 8) refuse("Use: factory withdraw <card> (at least 8 characters of its id).");
+  const [prefix] = words;
+  if (isJiyu()) {
+    if (values.project || values.manager) refuse("Use: factory withdraw <card>.");
+    changeHome((home) => {
+      const messages = [...home.chat, ...home.issues.flatMap((i) => i.thread)].filter((m) => m.by === "jiyu");
+      closeCards([cardForWithdrawal(messages, prefix)]);
+    });
+  } else {
+    const project = currentProject(values.project);
+    mutate(project, (s) => {
+      const id = caller(s);
+      if (!id || (values.manager && values.manager !== id)) refuseCaller("Only the card's owner may withdraw it.");
+      const messages = projectMessages(s, id), card = cardForWithdrawal(messages, prefix);
+      closeCards(messages.filter((m) => m.card === card.card));
+      const holder = id === LEAD ? s : managerRef(s, id);
+      if (holder.question?.card === card.card) holder.question = null;
+    });
+  }
+  say("Withdrawn.");
+};
+
 commands.answer = ({ values, positionals: words }) => {
   const project = currentProject(values.project), state = load(project), text = words.join(" "), id = chosenManager(state, values);
   // Closes the question; true when one was open.
@@ -3262,6 +3307,7 @@ Used by the manager
   check ["command"] [--repo id]   what must pass before a merge
   merge <task>                    merge an approved task
   chat <text>                     write to the person, on Home: an answer to what they wrote, not a report
+  withdraw <card>                 withdraw your card by id or a unique prefix of at least 8 characters
   send <project>[/<manager>] <text>
                                   message another manager; it waits until they can take it
   ask <question> [--issue n | --task id]      ask Jiyu, or the person when Jiyu isn't running
