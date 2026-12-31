@@ -1095,7 +1095,7 @@ export default class FactoryHome extends View {
       (accepted && !x.hold || x.status === "yours") && ["home-done-" + id, "Done", (cx) => this.act(["home", "done", id, String(x.thread.length)], cx), { icon: "done", primary: Boolean(x.ready), off }],
       done && Boolean(x.summary) && act("archive", "Archive"),
     ].filter(Boolean);
-    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(38).pb(16).gap(14)
+    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(16).pb(16).gap(14)
       .child(h_flex().w_full().flex_none().gap(9).items_center()
         .child(this.status(t, "home-chat-status", label, color))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.title ?? titleOf(x.text)))
@@ -1115,7 +1115,7 @@ export default class FactoryHome extends View {
     const live = terminals().find((a) => a.address === terminal && a.state === "live");
     const problem = (jiyu || life) && (!live ? "Not running" : isStuck(live) ? (life ? "Needs you" : live.report?.msg ?? "Needs permission") : "");
     const tip = `Open ${life ? "Life" : "Jiyu"}'s terminal`;
-    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(38).pb(16).gap(14)
+    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(16).pb(16).gap(14)
       .child(h_flex().w_full().flex_none().gap(9).items_center().child(life ? svg("mods/factory-sidebar/life.svg").size(24).text_color(t.muted) : jiyu ? this.face(t) : this.mark(t, x.project))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.name))
         .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `${tip}: ${problem}` : jiyu || life ? tip : "Open its terminal")
@@ -1198,7 +1198,7 @@ export default class FactoryHome extends View {
         .child(div().w_full().truncate().child(item.title))
         .when(Boolean(item.detail), (el) => el.child(div().w_full().truncate().text_size(11.5).text_color(t.dim).child(item.detail))))) : [];
     return v_flex().w_full().flex_none().gap(8)
-      .child(div().h(18).text_size(11.5).font_medium().text_color(t.dim).child("Today"))
+      .child(h_flex().w_full().h(28).mb(-10).items_center().text_size(11.5).font_medium().text_color(t.dim).child("Today"))
       .when(Boolean(message), (el) => el.child(div().text_size(12.8).text_color(t.muted).child(message)))
       .when(!message && items !== null, (el) => el.child(v_flex().w_full().gap(10)
         .when(!items.length, (el) => el.child(div().text_size(12.8).text_color(t.muted).child("Nothing left today")))
@@ -1210,9 +1210,10 @@ export default class FactoryHome extends View {
     const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);
     const error = this.draftError || this.error || this.loadError;
-    const body = v_flex().w_full().px(18).pt(38).pb(16).gap(22);
+    const body = v_flex().w_full().px(18).pt(16).pb(16).gap(22);
     const life = open?.id === "life";
     let issues = null; // keeps to the bottom, whatever its place in the order
+    let headed = false;
     if (life) {
       const today = this.today(t);
       if (today) body.child(today);
@@ -1228,8 +1229,10 @@ export default class FactoryHome extends View {
         }
         const section = this[id](t, live);
         if (!section) continue;
+        const top = !headed;
+        headed = true;
         body.child(v_flex().w_full().flex_none().gap(8)
-          .child(h_flex().w_full().h(18).gap(8).items_center()
+          .child(h_flex().w_full().h(top ? 28 : 18).when(top, (el) => el.mb(-10)).gap(8).items_center()
             .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.dim).child(title))
             .when(Boolean(section.right), (el) => el.child(section.right)))
           .child(v_flex().w_full().gap(section.gap ?? 8).children(section.rows)));
