@@ -204,6 +204,17 @@ replies are. A typed reply, `factory answer`, a replacement set in that conversa
 Done, Reject or `home complete` closes the card with `closedAt`. An answered or closed card refuses
 another answer.
 
+## Digs
+
+`factory dig --project p "<question>"` (the person or Jiyu) returns at once. A small Claude model
+(`dig` in the configuration) reads the project, and its answer, cut at 4000 characters, comes to
+Jiyu as news. It gets only Read, Grep and Glob, over the project's repository, attached
+repositories, worktrees and state folder. `.env*`, `*.pem`, `*.key`, `id_*` and `secrets` folders
+are denied. These are Claude Code's own permission rules, not an operating system sandbox.
+
+Three can run at once. One stops after 10 minutes. A dig is lost if its process or the Mac dies, and
+new digs follow the same usage lines as new work.
+
 ## Messages to managers
 
 A message to a manager is stored in the project's state (`mail`, per manager) before it is typed
@@ -228,10 +239,10 @@ from workers and reviewers are not kept.
 
 `factory` identifies the caller from its parent processes once per run. Home actions, sector changes
 (including `--sector`), `allow`, `deny`, `chat`, `tell`, `send`, `raise`, `take`, `report`, `ask`,
-`answer` and `verdict` use that identity. Home and sectors are for the person and Jiyu; Home card
-answers and command approvals are for the person; chat is for the person and that project's
-managers. The other messaging commands keep their existing rights, but refuse an agent claiming
-another identity through `HC_TERMINAL_ID`, including clearing it to claim to be the person.
+`answer`, `verdict` and `dig` use that identity. Home, sectors and digs are for the person and Jiyu;
+Home card answers and command approvals are for the person; chat is for the person and that
+project's managers. The other messaging commands keep their existing rights, but refuse an agent
+claiming another identity through `HC_TERMINAL_ID`, including clearing it to claim to be the person.
 
 A direct child of Herdr.app is the person. When `herdr-core` is in the ancestry, only the nearest
 terminal reported by `hc` determines the caller; a shell without an agent is the person. An app

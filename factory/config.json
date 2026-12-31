@@ -7,6 +7,7 @@
   "stopAt": { "five_hour": 80, "seven_day": 90 },
   "sectors": { "projects": "Projects" },
   "jiyu": { "model": "opus", "effort": "medium" },
+  "dig": { "model": "haiku", "effort": "low" },
   "roles": {
     "manager": { "cli": "claude", "model": "opus", "effort": "medium" },
     "reviewer": { "cli": "claude", "model": "opus", "effort": "medium" },
