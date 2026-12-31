@@ -91,8 +91,8 @@ export default class FactoryStatus extends View {
     });
   }
 
-  // Home opens Jiyu's chat, with the dashboard beside it. Starts Jiyu if needed.
-  openHome(id = "jiyu") {
+  // Home shows the chat or issue named, else what was open there last. Starts Jiyu if needed.
+  openHome(id = null) {
     const jiyu = shared("factory.status")?.jiyu?.terminal;
     if (this.showHome(jiyu, id)) return;
     if (this.startingJiyu) return;
@@ -212,7 +212,7 @@ export default class FactoryStatus extends View {
       for (const answer of page?.chat ?? []) {
         if (answer.by !== "jiyu" || answer.at <= (asked["chat/jiyu"] ?? 0)) continue;
         setShared("factory.asked", { ...shared("factory.asked"), "chat/jiyu": answer.at });
-        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: questionText(answer), action: { name: "factory-status.home" } });
+        if (!showingChat && answer.at > (page.read?.jiyu ?? 0)) notify({ title: "Jiyu wrote to you", body: questionText(answer), action: { name: "factory-status.home/chat/jiyu" } });
       }
       for (const q of questions) {
         if (asked[q.key] === q.at) continue;

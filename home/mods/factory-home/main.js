@@ -8,6 +8,8 @@ import { appHome, checking, exec, focused, home, layout, panes, readTextFile, ru
 import { showAgent } from "./where.js";
 import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
 
+// What Home shows again: the last chat or issue opened, null once it is closed or gone. Never Life.
+const LAST = "factory.home.last";
 const DAY = 86400000;
 const HOUR = 3600000;
 const LEAD = "manager";
@@ -99,7 +101,7 @@ export default class FactoryHome extends View {
     this.error = "";
     this.busy = false;
     this.prompts = new Map(); // a stuck agent → what it asks to be allowed
-    this.open = "jiyu";
+    this.open = shared(LAST) ?? null; // a chat, an issue's number, or nothing
     this.thread = ScrollHandle.new(); // its conversation
     this.newest = 0; // the bottom anchor's index in the last layout
     this.threadReady = false;
@@ -129,7 +131,7 @@ export default class FactoryHome extends View {
       this.takeRequest(cx);
       this.syncLife(cx);
       this.syncThread(cx);
-      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu", life: this.open === "life" && this.hasCenter() };
+      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" && Boolean(this.page && this.projects) && this.hasCenter(), life: this.open === "life" && this.hasCenter() };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     });
     cx.spawn(async (cx) => {
@@ -193,7 +195,10 @@ export default class FactoryHome extends View {
           this.restoredNew = true;
           if (!this.edited.has("new") && this.drafts.new) { this.newIssue.set_value(this.drafts.new); this.unsent.add("new"); }
         }
-        if (!this.shown()) this.open = "jiyu";
+        // Loading worked, so what is not found is gone: archived, or its manager retired.
+        if (this.open !== null && !this.shown()) this.open = null;
+        const last = shared(LAST) ?? null;
+        if (last !== null && !this.find(last)) setShared(LAST, null);
         this.markRead();
         this.prepareAnswers();
         this.prepareCards();
@@ -853,9 +858,13 @@ export default class FactoryHome extends View {
   pane() {
     return panes().find((p) => p.mod === "factory-home");
   }
-  // What the center shows: an issue, or a chat with Jiyu or a manager.
+  // The issue or the chat with this id, if it is still there.
+  find(id) {
+    return typeof id === "string" ? this.chatWith(id) : this.list().find((x) => x.id === id);
+  }
+  // What the center shows.
   shown() {
-    return typeof this.open === "string" ? this.chatWith(this.open) : this.list().find((x) => x.id === this.open);
+    return this.find(this.open);
   }
   markRead() {
     const x = this.page && this.projects && this.hasCenter() && this.pane().tab === focused()?.tab && window()?.active ? this.shown() : null;
@@ -868,22 +877,27 @@ export default class FactoryHome extends View {
   show(id, cx) {
     const pane = this.pane();
     if (shared("factory.home.chat")?.tab === pane?.tab) setShared("factory.home.chat", null);
-    this.navigate({ chat: id ?? "jiyu" }, cx);
+    this.navigate({ chat: id }, cx);
   }
 
   takeRequest(cx) {
     const request = shared("factory.home.chat"), pane = this.pane();
     if (!request || pane && request.tab !== pane.tab) return;
     setShared("factory.home.chat", null);
-    this.navigate({ chat: request.id ?? "jiyu", tab: request.tab }, cx);
+    this.navigate({ chat: request.id ?? shared(LAST) ?? null, tab: request.tab }, cx);
   }
 
   navigate(target, cx) {
     if (target.terminal || target.chat !== "life") this.life.leave();
     if (!target.terminal) {
-      this.hoveredMessage = null;
-      this.open = target.chat;
-      this.beginThread(cx);
+      // What is already in the center stays as it is, scrolled where the person left it.
+      if (target.chat === this.open && this.hasCenter()) this.keepBottom(cx);
+      else {
+        this.hoveredMessage = null;
+        this.open = target.chat;
+        this.beginThread(cx);
+      }
+      if (target.chat !== "life") setShared(LAST, target.chat);
       cx.notify();
     }
     if (this.navigation) {
@@ -1125,20 +1139,36 @@ export default class FactoryHome extends View {
             if ((jiyu || life) && terminal) this.navigate({ terminal }, cx);
             else if (terminal) showAgent(terminal);
           }, { icon: "terminal" })))
-        .when(!jiyu && !life, (el) => el.child(this.closer(t))))
+        .when(!life, (el) => el.child(this.closer(t))))
       .child(this.conversation(t, x).flex_1())
       .when(life && Boolean(this.life.error || this.life.readError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.life.error || this.life.readError)))
       .child(this.writing(t, life ? this.life.input : this.replies.get(x.id), x.id));
   }
 
-  // Every manager, to start a chat with.
-  managers(t, live) {
-    const all = this.projects.flatMap((p) => managersOf(p).map((m) => this.chatWith(`${p.project}/${m.id}`))).filter((x) => live.has(x.manager.terminal));
-    const jiyu = this.chatWith("jiyu");
-    if (!this.hasCenter() || this.open !== "jiyu" && (jiyu.fresh || jiyu.asks)) all.unshift(jiyu);
-    return h_flex().w_full().flex_none().flex_wrap().gap(6).px(18).children(all.map((x) => h_flex().id(`home-manager-${x.id}`).h(26).pl(5).pr(9).gap(6).flex_none().items_center().rounded(7).border_1()
-      .border_color(t.border).bg(x.id === this.open && this.hasCenter() ? t.selected : t.raised).text_size(12).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`Chat with ${x.name}`)
-      .on_click((_e, cx) => this.show(x.id === this.open && this.hasCenter() ? null : x.id, cx)).child(x.id === "jiyu" ? this.face(t) : this.mark(t, x.project)).child(x.id === "jiyu" ? "Jiyu" : x.manager.title).when(x.fresh || x.asks, (el) => el.child(this.dot(t, t.accent)))));
+  // Who to chat with: Jiyu, then every manager that is running.
+  contacts(t, live) {
+    const managers = this.projects.flatMap((p) => managersOf(p).filter((m) => live.has(m.terminal)).map((m) => this.chatWith(`${p.project}/${m.id}`)));
+    const rows = [this.chatWith("jiyu"), ...managers].map((x) => {
+      const open = x.id === this.open && this.hasCenter();
+      return h_flex().id(`home-contact-${x.id}`).w_full().flex_none().min_h(28).px(8).py(5).gap(9).items_center().rounded(7).text_size(12.8).cursor_pointer()
+        .when(open, (el) => el.bg(t.selected)).hover((s) => s.bg(open ? t.selected : t.hover))
+        .on_click((_e, cx) => this.show(x.id, cx))
+        .child(x.project ? this.mark(t, x.project) : this.face(t, 16))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(x.project ? x.manager.title : x.name))
+        .when(Boolean(x.fresh || x.asks), (el) => el.child(this.dot(t, t.accent)))
+        .when(Boolean(x.project), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(x.project.project)));
+    });
+    // Many managers scroll here rather than push the issues off the page.
+    return v_flex().w_full().flex_none().px(18).pt(6).pb(8).gap(8)
+      .child(div().h(18).flex_none().text_size(11.5).font_medium().text_color(t.dim).child("Contacts"))
+      .child(v_flex().id("home-contacts").mx(-8).max_h(280).overflow_y_scroll().gap(4).children(rows));
+  }
+
+  // The center while nothing is open.
+  nothing(t) {
+    return v_flex().id("home-nothing").flex_1().min_w(0).h_full().items_center().justify_center().gap(8)
+      .child(svg("mods/factory-sidebar/house.svg").size(24).flex_none().text_color(t.dim))
+      .child(div().text_size(12.8).text_color(t.dim).child("Pick a contact or an issue."));
   }
 
   // What the managers say: everything new since "Caught up", else their latest.
@@ -1207,7 +1237,9 @@ export default class FactoryHome extends View {
 
   render(cx) {
     const t = theme();
-    const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
+    const center = this.hasCenter();
+    const open = this.page && this.projects && center ? this.shown() : null;
+    const empty = this.open === null && center;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);
     const error = this.draftError || this.error || this.loadError;
     const body = v_flex().w_full().px(18).pt(16).pb(16).gap(22);
@@ -1219,8 +1251,8 @@ export default class FactoryHome extends View {
       if (today) body.child(today);
     }
     if (!life && error) body.child(div().w_full().whitespace_normal().text_size(12).text_color(t.blocked).child(error));
+    const live = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));
     if (!life && this.page && this.projects) {
-      const live = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));
       for (const { id, title } of this.page.sections) {
         if (id === "issues") {
           issues = v_flex().w_full().min_h(0).px(18).pt(6).pb(16).gap(8)
@@ -1238,13 +1270,14 @@ export default class FactoryHome extends View {
           .child(v_flex().w_full().gap(section.gap ?? 8).children(section.rows)));
       }
     }
-    root.child(div().id("factory-home-scroll").flex_1().min_h(150).overflow_y_scrollbar().child(body)).when(Boolean(issues), (el) => el.child(this.managers(t, new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x])))).child(issues));
+    root.child(div().id("factory-home-scroll").flex_1().min_h(150).overflow_y_scrollbar().child(body)).when(Boolean(issues), (el) => el.child(this.contacts(t, live)).child(issues));
     if (this.previews.has(this.full)) {
       return h_flex().id("home-full").size_full().p(24).items_center().justify_center().bg(t.background).cursor_pointer()
-        .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, open ? 1500 : 420, 860));
+        .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, open || empty ? 1500 : 420, 860));
     }
     return h_flex().size_full().min_h(0).items_start().bg(t.background).text_color(t.foreground)
       .when(Boolean(open), (el) => el.child(this.chat(t, open)))
-      .child(open ? root.w_2_5().flex_none().border_l_1().border_color(t.border) : root.flex_1().min_w(0));
+      .when(empty, (el) => el.child(this.nothing(t)))
+      .child(open || empty ? root.w_2_5().flex_none().border_l_1().border_color(t.border) : root.flex_1().min_w(0));
   }
 }
