@@ -77,7 +77,7 @@ export function messages(raw) {
     const queued = m.type === "attachment" && m.attachment?.type === "queued_command" && m.attachment.commandMode === "prompt";
     if (!["user", "assistant"].includes(m.type) && !queued) continue;
     if (queued && m.attachment.isMeta) continue;
-    const person = m.type === "user" || queued, content = queued ? m.attachment.content : m.message?.content;
+    const person = m.type === "user" || queued, content = queued ? m.attachment.prompt : m.message?.content;
     if (Array.isArray(content) && content.some((p) => p?.type === "tool_result" || p?.type === "tool_use")) continue;
     const text = typeof content === "string" && person ? content
       : Array.isArray(content) ? content.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n") : "";
