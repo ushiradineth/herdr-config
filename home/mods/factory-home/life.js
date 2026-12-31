@@ -68,6 +68,9 @@ else:
         sys.stdout.buffer.write(raw)
 `;
 
+const personText = (text) => text.replace(/^[\t ]*(?:<hc(?:[\t ]+[^>\r\n]*)?>|<\/hc>)[\t ]*(?:\r?\n|$)/gm, "").trim();
+const matchingText = (text) => personText(text).split("\n").map((line) => line.trimEnd()).join("\n");
+
 export function messages(raw) {
   const all = [], byId = new Map();
   for (const line of raw.split("\n").slice(0, -1)) {
@@ -79,8 +82,9 @@ export function messages(raw) {
     if (queued && m.attachment.isMeta) continue;
     const person = m.type === "user" || queued, content = queued ? m.attachment.prompt : m.message?.content;
     if (Array.isArray(content) && content.some((p) => p?.type === "tool_result" || p?.type === "tool_use")) continue;
-    const text = typeof content === "string" && person ? content
+    let text = typeof content === "string" && person ? content
       : Array.isArray(content) ? content.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n") : "";
+    if (person) text = personText(text);
     if (!text.trim() || !Number.isFinite(Date.parse(m.timestamp))) continue;
     if (person && /<\/?(?:command-name|local-command-stdout|system-reminder)\b|^\s*\[Request interrupted by user|^\s*This session is being continued from a previous conversation/i.test(text)) continue;
     const previous = m.type === "assistant" && m.message.id && byId.get(m.message.id);
@@ -140,7 +144,8 @@ export class LifeChat {
       const thread = messages(r.stdout.slice(split + 1));
       const remaining = thread.filter((m) => m.by === "person");
       this.pending = this.pending.filter((p) => {
-        const i = remaining.findIndex((m) => m.text === p.text && m.at >= p.at - 1000 && !p.seen.has(m.uuid ?? m.at));
+        const text = matchingText(p.text);
+        const i = remaining.findIndex((m) => matchingText(m.text) === text && m.at >= p.at - 1000 && !p.seen.has(m.uuid ?? m.at));
         if (i < 0) return true;
         remaining.splice(i, 1); return false;
       });
