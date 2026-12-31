@@ -29,6 +29,14 @@ export function lifeTerminals() {
     && (x.argv?.[0] === lifeCommand() || (folders.get(x.address) ?? x.foreground?.cwd) === lifeFolder()));
 }
 
+export function isLifeChat(terminal) {
+  const argv = terminal.argv?.[0] === lifeCommand() ? terminal.argv : terminal.foreground?.argv;
+  if (!argv?.length) return false;
+  const program = argv[0].split("/").pop();
+  if (program === "life") return argv.length === 1 || argv.length === 2 && argv[1] === "--continue";
+  return program === "claude" && !argv.slice(1).some((arg) => ["auth", "login", "setup", "check"].includes(arg));
+}
+
 const newId = (prefix) => prefix + Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
 
 async function terminal(address) {
@@ -56,7 +64,7 @@ async function start(cx, show, args) {
     run("tab.rename", { id: tab, name: "Life" });
     if (own) run("space.rename", { id: spaces().find((s) => s.tabs.some((x) => x.id === tab)).id, name: "Life" });
   }
-  show(address);
+  show(address, args.length === 0 || args[0] === "--continue");
   return address;
 }
 
@@ -81,11 +89,11 @@ function refused(said) {
   } });
 }
 
-/** Goes to Life, starting it when it isn't running. `show` puts a terminal on screen. */
+/** Goes to Life, starting it when absent. `show` selects its chat or its setup/login terminal. */
 export async function openLife(cx, show, args = ["--continue"]) {
   if (opening) return;
   const running = lifeTerminals()[0];
-  if (running) return show(running.address);
+  if (running) return show(running.address, isLifeChat(running));
   opening = true;
   try {
     let address;

@@ -6,7 +6,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
 import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, terminals, theme, watchFolder, window } from "herdr";
 import { showAgent } from "./where.js";
-import { LifeChat, deliver, lifeTerminals, PREPARE } from "./life.js";
+import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -101,7 +101,11 @@ export default class FactoryHome extends View {
     this.prompts = new Map(); // a stuck agent → what it asks to be allowed
     this.open = "jiyu";
     this.thread = ScrollHandle.new(); // its conversation
-    this.newest = 0; // the row of its newest message, as last drawn
+    this.newest = 0; // the bottom anchor's index in the last layout
+    this.threadReady = false;
+    this.threadGeneration = 0;
+    this.followEnd = true;
+    this.threadPosition = null;
     this.replies = new Map(); // one text box per conversation
     this.finished = new Set();
     this.unsent = new Set(); // the text boxes with something in them
@@ -119,10 +123,12 @@ export default class FactoryHome extends View {
     this.life = new LifeChat();
     this.life.input.send = (cx) => this.sendLife(cx);
     if (checking()) return;
+    this.beginThread(cx);
     this.takeRequest(cx);
     cx.timer.every(100, (cx) => {
       this.takeRequest(cx);
       this.syncLife(cx);
+      this.syncThread(cx);
       const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu", life: this.open === "life" && this.hasCenter() };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     });
@@ -180,7 +186,7 @@ export default class FactoryHome extends View {
       try {
         const [status, page] = await Promise.all([this.factory(["status", "--all"]), this.factory(["home"])]);
         for (const r of [status, page]) if (r.code !== 0) throw new Error(r.stderr || r.stdout);
-        const said = (page) => `${page?.on} ${page?.chat?.at(-1)?.at} ${page?.issues.reduce((n, x) => n + x.thread.length, 0)} ${this.projects?.reduce((n, p) => n + (p.chat?.length ?? 0), 0)}`, before = said(this.page);
+        const first = !this.page || !this.projects, previous = this.open;
         this.page = JSON.parse(page.stdout);
         this.projects = JSON.parse(status.stdout).sort((a, b) => a.project.localeCompare(b.project));
         if (!this.restoredNew) {
@@ -191,8 +197,8 @@ export default class FactoryHome extends View {
         this.markRead();
         this.prepareAnswers();
         this.prepareCards();
-        if (said(this.page) !== before && this.open !== "life") this.toNewest(cx);
-        else if (typeof this.open === "number") this.keepBottom(cx);
+        if (first || previous !== this.open) this.beginThread(cx);
+        else this.keepBottom(cx);
         this.preview(cx);
         this.keepDrafts();
         this.loadError = "";
@@ -202,18 +208,78 @@ export default class FactoryHome extends View {
   }
 
   toNewest(cx) {
-    const x = this.page && this.projects && this.shown();
-    if (x) {
-      this.newest = this.conversationRows(theme(), x).length - 1;
-      if (this.newest >= 0) this.thread.scroll_to_item(this.newest);
-    }
+    if (this.closed) return;
+    this.thread.scroll_to_item(this.newest);
     cx.notify();
   }
 
-  keepBottom(cx) {
-    const y = this.thread.offset().y;
-    if (y + this.thread.viewport_size().height < this.thread.content_size().height - 1) return;
+  position() {
+    return { y: this.thread.offset().y, height: this.thread.content_size().height, viewport: this.thread.viewport_size().height };
+  }
+
+  atEnd(position) {
+    return position.viewport > 0 && position.y + position.viewport >= position.height - 1;
+  }
+
+  beginThread(cx) {
+    const opening = this.threadOpening = { until: Date.now() + 300, measured: false };
+    this.threadGeneration++;
+    this.threadReady = false;
+    this.threadPosition = null;
+    this.threadScrolling = null;
+    this.followEnd = true;
     this.toNewest(cx);
+    const settle = (cx) => {
+      if (this.closed || this.threadOpening !== opening) return;
+      if ((opening.measured && this.atEnd(this.position())) || Date.now() >= opening.until) {
+        this.threadOpening = null;
+        this.threadReady = true;
+        this.threadPosition = this.position();
+        this.toNewest(cx);
+        return;
+      }
+      this.toNewest(cx);
+      cx.timer.after(20, settle);
+    };
+    cx.timer.after(20, settle);
+  }
+
+  threadLayout(id, generation, newest, cx) {
+    if (id !== this.open || generation !== this.threadGeneration || this.closed) return;
+    this.newest = newest;
+    if (this.threadOpening) {
+      this.threadOpening.measured = true;
+      this.toNewest(cx);
+    } else this.syncThread(cx);
+  }
+
+  syncThread(cx) {
+    if (this.closed || !this.threadReady || this.threadOpening || this.threadScrolling) return;
+    const now = this.position(), before = this.threadPosition;
+    if (!now.viewport) return;
+    if (this.atEnd(now)) this.followEnd = true;
+    else if (before && now.y < before.y) this.followEnd = false;
+    this.threadPosition = now;
+    if (this.followEnd && (!before || now.height !== before.height || now.viewport !== before.viewport)) this.toNewest(cx);
+  }
+
+  scrollThread(cx) {
+    if (this.threadOpening) return;
+    const scroll = this.threadScrolling = { from: this.threadScrolling?.from ?? this.thread.offset().y, following: this.threadScrolling?.following ?? this.followEnd };
+    this.followEnd = false;
+    cx.timer.after(20, (cx) => {
+      if (this.closed || this.threadScrolling !== scroll) return;
+      this.threadScrolling = null;
+      const now = this.position();
+      this.followEnd = this.atEnd(now) || (scroll.following && now.y >= scroll.from);
+      this.threadPosition = now;
+      if (this.followEnd) this.toNewest(cx);
+    });
+  }
+
+  keepBottom(cx) {
+    this.syncThread(cx);
+    if (this.followEnd) this.toNewest(cx);
   }
 
   syncLife(cx) {
@@ -230,20 +296,25 @@ export default class FactoryHome extends View {
     }
     if (Date.now() - (this.life.polled ?? 0) < 750) return;
     this.life.polled = Date.now();
+    const first = !this.life.stamp;
     cx.spawn(async (cx) => {
       const changed = await this.life.read();
       if (!this.life.active) return;
-      if (changed) this.toNewest(cx);
+      if (changed) {
+        if (first) this.beginThread(cx);
+        else this.keepBottom(cx);
+      }
       cx.notify();
     });
   }
 
   sendLife(cx) {
-    const life = this.life, written = life.input.value(), text = written.trim(), terminal = lifeTerminals()[0];
+    const life = this.life, written = life.input.value(), text = written.trim(), terminal = lifeTerminals().find(isLifeChat);
     if (!text || life.sending || !life.active) return;
     if (!terminal || isStuck(terminal)) { life.error = terminal ? "Answer in Life’s terminal." : "Life isn’t running."; cx.notify(); return; }
     const pending = { by: "person", text, at: Date.now(), pending: true, seen: new Set(life.thread.map((m) => m.uuid ?? m.at)) };
     life.pending.push(pending); life.sending = true; life.error = "";
+    this.followEnd = true;
     this.toNewest(cx);
     cx.spawn(async (cx) => {
       const sent = await deliver(terminal.address, text);
@@ -255,7 +326,7 @@ export default class FactoryHome extends View {
         life.pending = life.pending.filter((m) => m !== pending);
         if (life.active) life.error = "Couldn’t send. Try again.";
       }
-      if (life.active) { await life.read(); this.toNewest(cx); }
+      if (life.active) { await life.read(); this.keepBottom(cx); }
       cx.notify();
     });
   }
@@ -738,7 +809,7 @@ export default class FactoryHome extends View {
 
   // Jiyu took this issue and is working right now.
   isOn(x) {
-    if (x.id === "life") return lifeTerminals().some((a) => a.status === "working");
+    if (x.id === "life") return lifeTerminals().some((a) => isLifeChat(a) && a.status === "working");
     if (x.manager) return x.thread.at(-1)?.by === "person" && terminals().some((a) => a.address === x.manager.terminal && a.status === "working");
     if (x.id === "jiyu") return this.page.on === "jiyu" && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
     return this.page.on === x.id && !x.hold && !x.summary && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
@@ -805,7 +876,7 @@ export default class FactoryHome extends View {
     if (!target.terminal) {
       this.hoveredMessage = null;
       this.open = target.chat;
-      this.toNewest(cx);
+      this.beginThread(cx);
       cx.notify();
     }
     if (this.navigation) {
@@ -930,6 +1001,7 @@ export default class FactoryHome extends View {
         .when(!first, (el) => (mine ? el.rounded_tr(5) : el.rounded_tl(5))).when(!last, (el) => (mine ? el.rounded_br(5) : el.rounded_bl(5)))
         .when(Boolean(m.to), (el) => el.child(div().id(`home-quote-${x.id}-${m.at}`).w_full().min_w(0).truncate().text_size(11.5).text_color(t.dim)
           .when(all.some((old) => !old.event && old.at === m.to.at), (el) => el.cursor_pointer().on_click((_e, cx) => {
+            this.followEnd = false;
             this.thread.scroll_to_item(messageRows.get(m.to.at)); cx.notify();
           })).child(m.to.text)))
         .when(Boolean(m.questions), (el) => el.child(this.questionCard(t, m)))
@@ -951,7 +1023,14 @@ export default class FactoryHome extends View {
   }
 
   conversation(t, x) {
-    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(this.conversationRows(t, x).map((row) => row.flex_none()));
+    const rows = this.conversationRows(t, x), generation = this.threadGeneration;
+    const measured = (_size, cx) => this.threadLayout(x.id, generation, rows.length, cx);
+    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).opacity(this.threadReady ? 1 : 0).overflow_y_scroll().track_scroll(this.thread)
+      .on_size_change(measured).on_scroll_wheel((_e, cx) => this.scrollThread(cx))
+      .children(rows.map((row, i) => i === rows.length - 1
+        ? div().id(`home-tail-${x.id}-${generation}-${rows.length}`).w_full().flex_none().on_size_change(measured).child(row)
+        : row.flex_none()))
+      .child(div().h(1).w_full().flex_none());
   }
 
   issueWork(t, x) {
@@ -1026,7 +1105,7 @@ export default class FactoryHome extends View {
           .tooltip("Close").on_click((_e, cx) => this.show(null, cx)).child(svg("mods/pane/close.svg").size(13));
   }
   managerChat(t, x) {
-    const life = x.id === "life", jiyu = x.id === "jiyu", terminal = life ? lifeTerminals()[0]?.address : jiyu ? this.page.jiyu : x.manager.terminal;
+    const life = x.id === "life", jiyu = x.id === "jiyu", terminal = life ? lifeTerminals().find(isLifeChat)?.address : jiyu ? this.page.jiyu : x.manager.terminal;
     const live = terminals().find((a) => a.address === terminal && a.state === "live");
     const problem = (jiyu || life) && (!live ? "Not running" : isStuck(live) ? (life ? "Needs you" : live.report?.msg ?? "Needs permission") : "");
     const tip = `Open ${life ? "Life" : "Jiyu"}'s terminal`;

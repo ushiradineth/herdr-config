@@ -54,7 +54,7 @@ function showTerminalAt(address) {
   showAgent(address);
   showWork();
 }
-const goLife = (cx) => cx.spawn((cx) => openLife(cx, () => run("factory-status.life")));
+const goLife = (cx) => cx.spawn((cx) => openLife(cx, (address, chat) => chat ? run("factory-status.life") : showTerminalAt(address)));
 
 // Home is Jiyu's space; the status bar goes there, or starts Jiyu.
 const showHome = () => run("factory-status.home");
