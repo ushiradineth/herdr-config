@@ -68,7 +68,7 @@ else:
         sys.stdout.buffer.write(raw)
 `;
 
-const personText = (text) => text.replace(/^[\t ]*(?:<hc(?:[\t ]+[^>\r\n]*)?>|<\/hc>)[\t ]*(?:\r?\n|$)/gm, "").trim();
+const personText = (text) => text.replace(/^[\t ]*(?:<pasted_content id="[^"\r\n]+">|<\/pasted_content>)[\t ]*(?:\r?\n|$)/gm, "").trim();
 const matchingText = (text) => personText(text).split("\n").map((line) => line.trimEnd()).join("\n");
 
 export function messages(raw) {
