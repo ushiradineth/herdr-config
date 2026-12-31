@@ -55,18 +55,40 @@ const SPACE = "\u00a0"; // after each word laid out on its own, so the gap is th
 const MARKER = "[Image]"; // the pill drawn over it counts them in reading order, as a sent message does
 const bare = (path) => path.replace(/^`|`$/g, "");
 const inText = (path) => (/\/\.local\/state\/factory\/images\/\d+\.png$/.test(path) ? path : `\`${path}\``);
+// A box's text as it is sent and kept as a draft: each picture's marker gives way to its path.
+const sentText = ({ text, tokens }) => [...tokens].sort((a, b) => b.range.start - a.range.start)
+  .reduce((all, { range, token }) => `${all.slice(0, range.start).replace(/(\S)$/, "$1 ")}${inText(token.id)}${all.slice(range.end).replace(/^(\S)/, " $1")}`, text);
 // A picture's path as it is pasted: plain, in quotes, or with its spaces escaped.
-const PATH = /(?<![^\s'"`(])(['"`]?)((?:~|\/(?:Users|Volumes|private|tmp|var))\/[^\n'"`]*?\.(?:png|jpe?g|gif|webp))\1(?![\w/])/gi;
-const PICTURE = /^\/.+\.(png|jpe?g|gif|webp)$/i;
-const SAVE_PICTURE = `on run argv
-set shot to the clipboard as «class PNGf»
-set out to open for access POSIX file (item 1 of argv) with write permission
-write shot to out
-close access out
-end run`;
+const PATH = /(?<![^\s'"`(\]])(['"`]?)((?:~|\/(?:Users|Volumes|private|tmp|var))\/[^\n'"`]*?\.(?:png|jpe?g|gif|webp))\1(?![\w/])/gi;
+// Every picture path in a text, whether written as it is sent or as it was pasted.
+function pathsIn(text) {
+  const sent = [...text.matchAll(PASTED)].map((m) => ({ raw: m[0], found: bare(m[0]), index: m.index }));
+  const pasted = [...text.matchAll(PATH)].map((m) => ({ raw: m[0], found: m[2], index: m.index }))
+    .filter((m) => !sent.some((x) => m.index < x.index + x.raw.length && x.index < m.index + m.raw.length));
+  return [...sent, ...pasted];
+}
+// A picture on a line of its own. A card answer's line is indented by two spaces.
+const PICTURE = /^(?:  )?\/.+\.(png|jpe?g|gif|webp)$/i;
+// Arguments: the file to write, then a pasteboard's name, else the clipboard. Prints the file it wrote, or the
+// paths of the picture files the clipboard refers to, or nothing. A copied file also carries its icon as an image,
+// so a file reference is never read as image data.
+const SAVE_PICTURE = String.raw`ObjC.import("AppKit");
+function run([out, name]) {
+  const board = name ? $.NSPasteboard.pasteboardWithName(name) : $.NSPasteboard.generalPasteboard;
+  const save = (data) => { if (!data.writeToFileAtomically(out, false)) throw new Error("Not written"); return out; };
+  const png = board.dataForType("public.png");
+  if (!png.isNil()) return save(png);
+  const urls = board.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), $({ NSPasteboardURLReadingFileURLsOnlyKey: true }));
+  const files = ObjC.deepUnwrap(urls.valueForKeyPath("filePathURL.path")); // urls.count is a string, so "0" is true
+  if (files.length) return files.filter((path) => /\.(png|jpe?g|gif|webp)$/i.test(path) && !/[\x60\n]/.test(path)).join("\n");
+  const image = $.NSImage.alloc.initWithPasteboard(board);
+  if (image.isNil()) return "";
+  return save($.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})));
+}`;
 const isPicture = (line) => PICTURE.test(line) && !line.match(PASTED);
-const picturesIn = (text) => (text ?? "").split("\n").flatMap((line) => (isPicture(line) ? [line] : (line.match(PASTED) ?? []).map(bare)));
+const picturesIn = (text) => (text ?? "").split("\n").flatMap((line) => (isPicture(line) ? [line.trimStart()] : (line.match(PASTED) ?? []).map(bare)));
 const wordsIn = (text) => { let n = 0; return text.split("\n").filter((line) => !isPicture(line)).join("\n").replace(PASTED, () => `[Image ${++n}]`).trim(); };
+const asSent = (text) => text?.split("\n").map((line) => (isPicture(line.trim()) ? inText(line.trim()) : line)).join("\n");
 const titleOf = (text) => wordsIn(text).split("\n").find((line) => line.trim()) ?? "Picture";
 // The card in a conversation that still waits for the person: until answered or closed, read or not.
 const openCard = (messages) => messages?.findLast((m) => m.questions && !m.answeredAt && !m.closedAt);
@@ -116,10 +138,11 @@ export default class FactoryHome extends View {
     this.draftError = "";
     this.previews = new Map(); // picture → { file, w, h }, its small copy
     this.looked = new Map(); // a path as pasted → the picture there, or null
-    this.lookups = new Set(); // those still running
+    this.lookups = new Set(); // those and pastes still running; a failed paste gives its box
+    this.saving = new Set(); // pasted pictures not yet written
     this.full = null; // the picture shown large over the page
     this.previewed = null; // the paths it last ran for; none yet, so the first run clears old copies // the pictures those were made for
-    this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text]);
+    this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text], cx);
     this.life = new LifeChat();
     this.life.input.send = (cx) => this.sendLife(cx);
     if (checking()) return;
@@ -191,12 +214,12 @@ export default class FactoryHome extends View {
         this.projects = JSON.parse(status.stdout).sort((a, b) => a.project.localeCompare(b.project));
         if (!this.restoredNew) {
           this.restoredNew = true;
-          if (!this.edited.has("new") && this.drafts.new) { this.newIssue.set_value(this.drafts.new); this.unsent.add("new"); }
+          if (!this.edited.has("new") && this.drafts.new) this.restore(this.newIssue, "new", cx);
         }
         if (!this.shown()) this.open = "jiyu";
         this.markRead();
-        this.prepareAnswers();
-        this.prepareCards();
+        this.prepareAnswers(cx);
+        this.prepareCards(cx);
         if (first || previous !== this.open) this.beginThread(cx);
         else this.keepBottom(cx);
         this.preview(cx);
@@ -355,36 +378,43 @@ export default class FactoryHome extends View {
     });
   }
 
+  // A send waits for pictures on their way. A paste that fails in one of its boxes stops it.
+  afterLookups(inputs, cx, send) {
+    cx.spawn(async (cx) => {
+      const failed = await Promise.all(this.lookups);
+      if (!inputs.some((input) => failed.includes(input))) send(cx);
+      cx.notify();
+    });
+  }
+
   // A text box that grows with its text. Enter sends, Shift+Enter starts a line.
-  box(placeholder, key, command) {
+  box(placeholder, key, command, cx) {
     const input = TextareaState.new({ placeholder });
     input.set_auto_grow(1, 12);
     input.send = (cx) => {
-      if (this.lookups.size) return cx.spawn(async (cx) => { await Promise.all(this.lookups); input.send(cx); });
-      // Each picture's marker gives way to its path.
-      const { text: written, tokens } = input.content(), text = [...tokens].sort((a, b) => b.range.start - a.range.start)
-        .reduce((all, { range, token }) => `${all.slice(0, range.start).replace(/(\S)$/, "$1 ")}${inText(token.id)}${all.slice(range.end).replace(/^(\S)/, " $1")}`, written).trim();
+      if (this.lookups.size) return this.afterLookups([input], cx, (cx) => input.send(cx));
+      const written = sentText(input.content()), text = written.trim();
       // What was typed while it was sent stays.
       const target = this.replyTarget(key), args = command(text);
       if (target) args.splice(args.indexOf("--"), 0, "--to", String(target.at));
       if (text) this.act(args, cx, (cx) => {
         if (target && this.replyTarget(key)?.at === target.at) this.setReplyTarget(key, null, cx);
-        if (input.value() === written) {
+        if (sentText(input.content()) === written) {
           input.set_value(""); this.unsent.delete(key); delete this.drafts[key];
           cx.spawn(async (cx) => { await this.saveDrafts(); cx.notify(); });
         }
       });
     };
-    input.on("change", (_e, cx) => {
+    input.changed = (cx) => {
       if (input.value().trim()) this.unsent.add(key); else this.unsent.delete(key);
-      const { text, tokens } = input.content();
-      const draft = [...tokens].sort((a, b) => b.range.start - a.range.start).reduce((text, { range }) => text.slice(0, range.start) + text.slice(range.end), text);
+      const draft = sentText(input.content());
       this.edited.add(String(key));
       if (draft) this.drafts[key] = draft; else delete this.drafts[key];
       const revision = this.draftRevision = (this.draftRevision ?? 0) + 1;
       if (!checking()) cx.timer.after(300, (cx) => { if (revision === this.draftRevision) cx.spawn(async (cx) => { await this.saveDrafts(); cx.notify(); }); });
-      this.findPaths(input, cx); cx.notify();
-    });
+      cx.notify();
+    };
+    input.on("change", (_e, cx) => { input.changed(cx); this.findPaths(input, cx); });
     input.on("submit", ({ shift }, cx) => {
       if (shift) return;
       // The box has already put Enter's line break in, at the cursor.
@@ -392,8 +422,8 @@ export default class FactoryHome extends View {
       if (input.value()[at - 1] === "\n") { input.set_selected_range({ start: at - 1, end: at }); input.replace(""); }
       input.send(cx);
     });
-    input.on("paste_other", (_e, cx) => this.paste(input, key, cx));
-    if (this.drafts[key]) { input.set_value(this.drafts[key]); this.unsent.add(key); }
+    input.on("paste_other", (_e, cx) => this.paste(input, cx));
+    if (this.drafts[key]) this.restore(input, key, cx);
     return input;
   }
 
@@ -411,56 +441,91 @@ export default class FactoryHome extends View {
     cx.notify();
   }
 
+  // A draft's pictures are paths in its text. Those still there get their markers back.
+  restore(input, key, cx) {
+    input.set_value(this.drafts[key]);
+    this.unsent.add(key);
+    this.findPaths(input, cx);
+  }
+
   // Keeps the clipboard's picture as a file only the person can read, and marks its place in the text.
-  // `factory home archive` deletes it.
-  paste(input, key, cx) {
+  // `factory home archive` deletes it. The marker goes in at once, so the box holds its place while the file is
+  // written; selected text stays until there is a picture to put in its place.
+  paste(input, cx) {
     const folder = `${home()}/.local/state/factory/images`, file = `${folder}/${Date.now()}.png`;
+    const { start, end } = input.selected_range(), selected = input.value().slice(start, end);
+    let done;
+    const pasting = new Promise((resolve) => { done = resolve; });
+    this.lookups.add(pasting);
+    this.saving.add(file);
+    this.error = "";
+    input.set_selected_range({ start: end, end });
+    input.replace_with_token({ id: file, text: MARKER });
+    input.changed(cx);
     cx.spawn(async (cx) => {
+      let paths = [], error;
       try {
-        const r = await exec("/bin/sh", ["-c", 'umask 077; mkdir -p "$1" && osascript -e "$3" "$2" || { rm -f "$2"; exit 1; }', "sh", folder, file, SAVE_PICTURE]);
-        this.error = r.code === 0 ? "" : "There is no picture to paste.";
-        if (r.code === 0) {
-          input.replace_with_token({ id: file, text: MARKER });
-          this.unsent.add(key);
-          this.preview(cx);
-        }
-      } catch (e) { this.error = String(e?.message ?? e); }
+        const r = await exec("/bin/sh", ["-c", 'umask 077; mkdir -p "$1" && osascript -l JavaScript -e "$3" "$2" || { rm -f "$2"; exit 1; }', "sh", folder, file, SAVE_PICTURE]);
+        if (r.code === 0) paths = r.stdout.split("\n").filter(Boolean);
+        if (!paths.length) error = r.code === 0 ? "There is no picture to paste." : "Couldn't save the picture.";
+      } catch (e) { error = String(e?.message ?? e); }
+      if (error) this.error = error;
+      this.saving.delete(file);
+      const held = !this.closed && input.tokens().find(({ token }) => token.id === file); // unless the person took it out
+      if (held) {
+        const over = !error && input.value().slice(0, held.range.start).endsWith(selected) ? selected.length : 0;
+        this.place(input, held.range.start - over, held.range.end, paths, cx);
+      }
+      this.lookups.delete(pasting);
+      done(error && input);
       cx.notify();
     });
   }
 
+  // Puts a marker for each picture over a stretch of the text, or takes the stretch out. The cursor keeps its place.
+  place(input, start, end, paths, cx) {
+    const at = input.selected_range().start, now = start + paths.length * MARKER.length;
+    input.set_selected_range({ start, end });
+    if (!paths.length) input.replace("");
+    for (const id of paths) input.replace_with_token({ id, text: MARKER });
+    const to = at >= end ? at - end + now : at > start ? now : at;
+    input.set_selected_range({ start: to, end: to });
+    input.changed(cx);
+    this.preview(cx);
+    cx.notify();
+  }
+
   // The path of a picture on this Mac becomes its marker too. Each path is looked up once.
   findPaths(input, cx) {
-    for (const [raw, , found] of input.value().matchAll(PATH)) {
-      if (this.looked.has(raw)) { if (this.looked.get(raw)) this.swap(input, raw, cx); continue; }
-      const path = found.replace(/^~/, home()).replace(/\\(.)/g, "$1");
-      this.looked.set(raw, null);
+    for (const { raw, found } of pathsIn(input.value())) {
+      let known = this.looked.get(raw);
+      if (known === null) continue;
+      if (typeof known === "string") { this.swap(input, raw, cx); continue; }
+      if (!known) {
+        const path = found.replace(/^~/, home()).replace(/\\(.)/g, "$1");
+        known = exec("/bin/test", ["-f", path]).then((r) => (r.code === 0 ? path : null), () => null); // else it stays text
+        this.looked.set(raw, known);
+      }
       let done;
       const lookup = new Promise((resolve) => { done = resolve; });
       this.lookups.add(lookup);
       cx.spawn(async (cx) => {
-        try {
-          if ((await exec("/bin/test", ["-f", path])).code !== 0) return;
-          this.looked.set(raw, path);
-          this.swap(input, raw, cx);
-        } catch { /* it stays text */ } finally { this.lookups.delete(lookup); done(); }
+        const path = await known;
+        this.looked.set(raw, path);
+        try { if (path) this.swap(input, raw, cx); }
+        finally { this.lookups.delete(lookup); done(); }
       });
     }
   }
   swap(input, raw, cx) {
-    const m = [...input.value().matchAll(PATH)].find((m) => m[0] === raw);
-    if (!m) return;
-    const start = m.index, end = start + raw.length, at = input.selected_range().start, now = start + MARKER.length;
-    input.set_selected_range({ start, end });
-    input.replace_with_token({ id: this.looked.get(raw), text: MARKER });
-    const to = at >= end ? at - end + now : at > start ? now : at;
-    input.set_selected_range({ start: to, end: to });
-    this.preview(cx);
-    cx.notify();
+    const m = pathsIn(input.value()).find((m) => m.raw === raw);
+    if (m) this.place(input, m.index, m.index + raw.length, [this.looked.get(raw)], cx);
   }
   // Pictures in unsent text look unused to the program, which deletes those after a day. A new date keeps them.
   keepDrafts() {
-    const files = [...this.replies.values(), this.newIssue].flatMap((input) => input.tokens().map(({ token }) => token.id)).filter((path) => inText(path) === path);
+    const texts = Object.entries(this.drafts).filter(([key]) => !key.startsWith("card/")).map(([, text]) => text)
+      .concat([...this.cards.values()].flatMap((c) => Object.values(c.answers).map((a) => a?.text)));
+    const files = [...new Set(texts.flatMap(picturesIn))].filter((path) => inText(path) === path);
     if (!files.length || Date.now() - (this.kept ?? 0) < HOUR) return; // a touch is a change in the watched folder
     this.kept = Date.now();
     exec("/usr/bin/touch", ["-c", ...files]).catch(() => {});
@@ -469,7 +534,10 @@ export default class FactoryHome extends View {
   // One run at a time: an older one ending last would delete what a newer one made.
   preview(cx) {
     if (this.previewing || !this.page || !this.projects) return;
-    const paths = [...new Set([...this.list().flatMap((x) => [x, ...x.thread]), ...(this.page.chat ?? []), ...this.projects.flatMap((p) => p.chat ?? [])].flatMap((m) => picturesIn(m.text)).concat([...this.replies.values(), this.newIssue].flatMap((input) => input.tokens().map(({ token }) => token.id))))];
+    const messages = [...this.list().flatMap((x) => [x, ...x.thread]), ...(this.page.chat ?? []), ...this.projects.flatMap((p) => p.chat ?? [])];
+    const inputs = [...this.replies.values(), this.newIssue, ...[...this.cards.values()].flatMap((c) => c.inputs)];
+    const paths = [...new Set(messages.flatMap((m) => [m.text, ...Object.values(m.answers ?? {}).map((a) => a.text)].flatMap(picturesIn))
+      .concat(inputs.flatMap((input) => input.tokens().map(({ token }) => token.id)).filter((path) => !this.saving.has(path))))];
     if (paths.join("\n") === this.previewed) return;
     this.previewing = true;
     cx.spawn(async (cx) => {
@@ -500,7 +568,7 @@ export default class FactoryHome extends View {
       let from = 0;
       for (const m of line.matchAll(PASTED)) {
         const path = bare(m[0]), i = ++n;
-        parts.push(...words(line.slice(from, m.index)), div().id(`home-pill-${id}-${i}`).flex_none().cursor_pointer().on_click((_e, cx) => this.enlarge(path, cx)).mr(4).child(this.pill(t, path, `Image ${i}`, 20)));
+        parts.push(...words(line.slice(from, m.index)), div().id(`home-pill-${id}-${i}`).flex_none().cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); this.enlarge(path, cx); }).mr(4).child(this.pill(t, path, `Image ${i}`, 20)));
         from = m.index + m[0].length;
       }
       return h_flex().w_full().min_h(20).flex_wrap().gap_y(2).items_center().children([...parts, ...words(line.slice(from))]);
@@ -520,19 +588,19 @@ export default class FactoryHome extends View {
   }
 
   // Inputs can't be made while rendering, so reload() makes one for each question and issue.
-  prepareAnswers() {
-    if (!this.replies.has("jiyu")) this.replies.set("jiyu", this.box("Message", "jiyu", (text) => ["home", "say", "--", text]));
+  prepareAnswers(cx) {
+    if (!this.replies.has("jiyu")) this.replies.set("jiyu", this.box("Message", "jiyu", (text) => ["home", "say", "--", text], cx));
     for (const { id, status, summary } of this.page.issues) {
       if (status === "archived" || summary || this.replies.has(id)) continue;
-      this.replies.set(id, this.box("Reply", id, (text) => ["home", "reply", String(id), "--", text]));
+      this.replies.set(id, this.box("Reply", id, (text) => ["home", "reply", String(id), "--", text], cx));
     }
     for (const p of this.projects) for (const m of managersOf(p)) {
       const key = `${p.project}/${m.id}`;
-      if (!this.replies.has(key)) this.replies.set(key, this.box("Message", key, (text) => ["chat", "--project", p.project, "--manager", m.id, "--", text]));
+      if (!this.replies.has(key)) this.replies.set(key, this.box("Message", key, (text) => ["chat", "--project", p.project, "--manager", m.id, "--", text], cx));
     }
   }
 
-  prepareCards() {
+  prepareCards(cx) {
     const messages = [...(this.page.chat ?? []), ...this.page.issues.flatMap((x) => x.thread), ...this.projects.flatMap((p) => p.chat ?? [])];
     for (const m of messages) {
       if (!m.questions || !m.card) continue;
@@ -547,20 +615,27 @@ export default class FactoryHome extends View {
           const input = TextareaState.new({ placeholder: q.options ? "Add something" : "Your answer" });
           input.set_auto_grow(1, 12);
           input.set_value(c.answers[q.id]?.text ?? "");
+          input.changed = (cx) => {
+            if (this.cardClosed(c)) return;
+            c.answers[q.id] = { ...c.answers[q.id], text: sentText(input.content()) };
+            this.keepCard(c, cx);
+          };
           input.on("change", (_e, cx) => {
             if (this.cardClosed(c)) return;
-            c.answers[q.id] = { ...c.answers[q.id], text: input.value() };
-            this.keepCard(c, cx);
+            input.changed(cx);
+            this.findPaths(input, cx);
           });
+          input.on("paste_other", (_e, cx) => { if (!this.cardClosed(c)) this.paste(input, cx); });
           input.on("submit", ({ shift }, cx) => {
             if (shift) return;
             const at = input.selected_range().start;
             if (input.value()[at - 1] === "\n") { input.set_selected_range({ start: at - 1, end: at }); input.replace(""); }
-            c.answers[q.id] = { ...c.answers[q.id], text: input.value() };
+            c.answers[q.id] = { ...c.answers[q.id], text: sentText(input.content()) };
             this.advanceCard(c, cx);
           });
           return input;
         });
+        if (!this.cardClosed(c)) for (const input of c.inputs) this.findPaths(input, cx); // a draft's markers
       }
       c.message = m;
       if (this.cardClosed(c) && this.drafts[key] !== undefined) {
@@ -600,6 +675,7 @@ export default class FactoryHome extends View {
   }
 
   sendCard(c, cx) {
+    if (this.lookups.size) return this.afterLookups(c.inputs, cx, (cx) => this.sendCard(c, cx));
     if (this.busy || c.sending || c.sent || this.cardClosed(c)) return;
     c.sending = true; this.error = "";
     cx.notify();
@@ -640,7 +716,12 @@ export default class FactoryHome extends View {
     const answers = m.answers ?? (m.closedAt ? {} : c.answers), id = `home-card-${m.card}`;
     const short = (q, i, editable) => div().id(`${id}-summary-${i}`).w_full().min_w(0).whitespace_normal().text_size(folded ? 11.5 : 12.8).text_color(folded ? t.dim : t.foreground)
       .when(editable, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.moveCard(c, i, cx)))
-      .child(m.closedAt && !m.answers ? q.question : `${q.question} — ${this.cardAnswer(q, answers[q.id])}`);
+      .child(said(q, i));
+    const said = (q, i) => {
+      if (m.closedAt && !m.answers) return q.question;
+      const a = answers[q.id], text = `${q.question} — ${this.cardAnswer(q, a && { ...a, text: asSent(a.text) })}`;
+      return text.match(PASTED) ? this.withPictures(t, `${id}-summary-${i}`, text) : text;
+    };
     const body = v_flex().w_full().min_w(0).gap(8);
     if (folded) return body.children(qs.map((q, i) => short(q, i, false)))
       .when(Boolean(m.closedAt && !m.answeredAt), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Answered in the chat")));
@@ -659,7 +740,7 @@ export default class FactoryHome extends View {
           .when(Boolean(o.then), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim).child(o.then)))
           .when(Boolean(o.suggested), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Suggested")));
       }))
-      .child(Textarea.new(c.inputs[c.index]).w_full().min_w(0).min_h(32).px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .child(this.textarea(t, c.inputs[c.index]).w_full())
       .child(h_flex().w_full().gap(8).items_center()
         .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(qs.length > 1 ? `${c.index + 1} of ${qs.length}` : ""))
         .when(c.index > 0, (el) => el.child(this.button(t, `${id}-back`, "Back", (cx) => this.moveCard(c, c.index - 1, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap()))
@@ -942,10 +1023,14 @@ export default class FactoryHome extends View {
       .when(idle, (el) => el.opacity(0.5)).when(!idle, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => onClick(cx))).child(icon ? svg(`mods/factory-home/${icon}.svg`).size(14) : text);
   }
 
+  textarea(t, input) {
+    return Textarea.new(input).token(({ token, range, line_height }) => this.pill(t, token.id, `Image ${input.tokens().filter((x) => x.range.start <= range.start).length}`, line_height)).on_token_click(({ token }, cx) => this.enlarge(token.id, cx)).min_w(0).min_h(32).px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground);
+  }
+
   writing(t, input, key) {
     const target = this.replyTarget(key);
     const row = h_flex().w_full().flex_none().gap(8).items_end()
-      .child(Textarea.new(input).token(({ token, range, line_height }) => this.pill(t, token.id, `Image ${input.tokens().filter((x) => x.range.start <= range.start).length}`, line_height)).on_token_click(({ token }, cx) => this.enlarge(token.id, cx)).flex_1().min_w(0).min_h(32).px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .child(this.textarea(t, input).flex_1())
       .when(key === "life" ? Boolean(input.value().trim()) : this.unsent.has(key), (el) => el.child(this.button(t, `home-send-${key}`, "Send", (cx) => input.send(cx), { primary: true, icon: "send", off: key === "life" && this.life.sending ? "Sending" : "" }).size(32)));
     return v_flex().w_full().flex_none().gap(4)
       .on_key_down((e, cx) => { if (e.key === "escape" && this.replyTarget(key)) { this.setReplyTarget(key, null, cx); cx.stop_propagation(); } })
@@ -1008,7 +1093,7 @@ export default class FactoryHome extends View {
       if (late) rows.push(middle().text_size(11).text_color(t.dim).child(sentAt(m.at)));
       const mine = m.by === "person", first = late || side(timeline[n - 1]?.m) !== m.by, last = side(timeline[n + 1]?.m) !== m.by || pause(m, all[i + 1]);
       messageRows.set(m.at, rows.length);
-      const inline = !privateChat && Boolean(m.text.match(PASTED)), said = privateChat ? m.text : m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = privateChat ? [] : m.text.split("\n").filter(isPicture);
+      const inline = !privateChat && Boolean(m.text.match(PASTED)), said = privateChat ? m.text : m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = privateChat ? [] : m.text.split("\n").filter(isPicture).map((line) => line.trimStart());
       const bubble = v_flex().when(Boolean(m.questions), (el) => el.w_full()).max_w(680).min_w(0).gap(8).px(13).py(7).rounded(17).bg(mine ? t.selected : t.background).border_1().border_color(mine ? t.selected : t.border).text_size(12.8).text_color(t.foreground)
         .when(Boolean(m.pending), (el) => el.opacity(0.5))
         .when(!first, (el) => (mine ? el.rounded_tr(5) : el.rounded_tl(5))).when(!last, (el) => (mine ? el.rounded_br(5) : el.rounded_bl(5)))
