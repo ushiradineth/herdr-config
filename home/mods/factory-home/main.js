@@ -984,7 +984,13 @@ export default class FactoryHome extends View {
     const face = () => (privateChat ? svg("mods/factory-sidebar/life.svg").size(24).flex_none().text_color(t.muted) : x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
     const middle = () => h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
     const rows = [], messageRows = new Map();
-    all.forEach((m, i) => {
+    const timeline = all.map((m, i) => ({ m, i, at: m.at }));
+    if (!x.manager && x.id !== "jiyu" && !privateChat) {
+      timeline.push(...this.issueWork(t, x));
+      timeline.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
+    }
+    timeline.forEach(({ m, i, rows: work }, n) => {
+      if (work) { rows.push(...work); return; }
       if (m.event) {
         rows.push(middle().child(this.dot(t, { accepted: t.done, done: t.done, started: t.working, resumed: t.done }[m.event] ?? t.dim))
           .child({ accepted: `${me} accepted this`, handed: `Jiyu gave this to ${x.project}`, started: `${x.project} started`, done: `${me} is done with this`, hold: `${me} put this on hold`, resumed: `${me} resumed this`, yours: `Jiyu left this to ${me}` }[m.event] ?? m.event)
@@ -993,7 +999,7 @@ export default class FactoryHome extends View {
       }
       const pause = (a, b) => b.at - a.at > 10 * 60000, late = i === 0 || pause(all[i - 1], m);
       if (late) rows.push(middle().text_size(11).text_color(t.dim).child(sentAt(m.at)));
-      const mine = m.by === "person", first = late || side(all[i - 1]) !== m.by, last = side(all[i + 1]) !== m.by || pause(m, all[i + 1]);
+      const mine = m.by === "person", first = late || side(timeline[n - 1]?.m) !== m.by, last = side(timeline[n + 1]?.m) !== m.by || pause(m, all[i + 1]);
       messageRows.set(m.at, rows.length);
       const inline = !privateChat && Boolean(m.text.match(PASTED)), said = privateChat ? m.text : m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = privateChat ? [] : m.text.split("\n").filter(isPicture);
       const bubble = v_flex().when(Boolean(m.questions), (el) => el.w_full()).max_w(680).min_w(0).gap(8).px(13).py(7).rounded(17).bg(mine ? t.selected : t.background).border_1().border_color(mine ? t.selected : t.border).text_size(12.8).text_color(t.foreground)
@@ -1015,7 +1021,6 @@ export default class FactoryHome extends View {
         : h_flex().w_full().mt(first ? 6 : 0).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(content))
         .id(id).on_hover((over, cx) => { this.hoveredMessage = over ? id : this.hoveredMessage === id ? null : this.hoveredMessage; cx.notify(); }));
     });
-    if (!x.manager && x.id !== "jiyu" && !privateChat) rows.push(...this.issueWork(t, x));
     if (this.isOn(x)) rows.push(h_flex().w_full().mt(6).gap(8).items_end().child(face())
       .child(h_flex().h(34).px(13).gap(4).items_center().rounded(17).border_1().border_color(t.border).text_size(16).text_color(t.muted)
         .children([0, 1, 2].map((i) => div().w(7).flex_none().frames([0, 1, 2, 3].map((n) => (n === i ? "•" : "·")), 260)))));
@@ -1043,34 +1048,28 @@ export default class FactoryHome extends View {
       }
     }
     const middle = () => h_flex().w_full().min_w(0).py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
-    const row = (task, key) => {
+    const at = (task) => task.status !== "done" && task.usageLimit ? task.usageLimit.at : task.since;
+    const row = (task, group) => {
       const state = task.status === "done" ? "done" : task.usageLimit ? "usage limit" : { queued: "waiting", working: "working", submitted: "in review", review: "in review", changes: "sent back", approved: "approved", stopped: "stopped" }[task.status];
-      const since = task.status !== "done" && task.usageLimit ? task.usageLimit.at : task.since;
-      const text = `${task.id} · ${task.model ?? task.role ?? task.modelName ?? "Unknown model"} · ${state}${since == null ? "" : ` · ${ago(since)}`}`;
+      const since = at(task);
+      const text = `${groups.length > 1 ? `${group.name} · ` : ""}${task.id} · ${task.model ?? task.role ?? task.modelName ?? "Unknown model"} · ${state}${since == null ? "" : ` · ${ago(since)}`}`;
       const address = task.liveTerminal ?? (task.status === "review" ? task.reviewer : task.terminal);
       const live = address && terminals().some((a) => a.address === address && a.state === "live");
-      return middle().id(`home-work-${x.id}-${key}/${task.id}`).when(Boolean(live), (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click(() => showAgent(address)))
+      return middle().id(`home-work-${x.id}-${group.key}/${task.id}`).when(Boolean(live), (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click(() => showAgent(address)))
         .child(this.dot(t, { working: t.working, "in review": t.working, approved: t.done, done: t.done, "usage limit": t.blocked }[state] ?? t.dim))
         .child(div().min_w(0).truncate().tooltip(text).child(text));
     };
-    const rows = [];
-    const add = (done) => {
-      for (const g of groups) {
-        const tasks = g.tasks.filter((task) => (task.status === "done") === done);
-        if (!tasks.length) continue;
-        if (groups.length > 1) rows.push(middle().child(div().min_w(0).truncate().tooltip(g.name).child(g.name)));
-        rows.push(...tasks.map((task) => row(task, g.key)));
-      }
-    };
-    if (x.status !== "complete") add(false);
-    const done = groups.reduce((n, g) => n + g.tasks.filter((task) => task.status === "done").length, 0);
-    if (done) {
-      rows.push(middle().id(`home-work-done-${x.id}`).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => {
+    const tasks = groups.flatMap((group) => group.tasks.map((task) => ({ task, group, at: at(task) })));
+    const done = tasks.filter(({ task }) => task.status === "done").sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
+    const rows = x.status === "complete" ? [] : tasks.filter(({ task }) => task.status !== "done").map(({ task, group, at }) => ({ at, rows: [row(task, group)] }));
+    if (done.length) {
+      const finished = [middle().id(`home-work-done-${x.id}`).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => {
         this.keepBottom(cx);
         if (this.finished.has(x.id)) this.finished.delete(x.id); else this.finished.add(x.id);
         cx.notify();
-      }).child(`${done} ${done === 1 ? "task" : "tasks"} done`));
-      if (this.finished.has(x.id)) add(true);
+      }).child(`${done.length} ${done.length === 1 ? "task" : "tasks"} done`)];
+      if (x.status !== "complete" && this.finished.has(x.id)) finished.push(...done.map(({ task, group }) => row(task, group)));
+      rows.push({ at: done.reduce((latest, item) => item.at == null ? latest : Math.max(latest ?? item.at, item.at), undefined), rows: finished });
     }
     return rows;
   }
