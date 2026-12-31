@@ -441,13 +441,12 @@ export default class FactorySidebar extends View {
         .when(Boolean(branch), (el) => el.child(h_flex().flex_none().gap(3).items_center()
           .child(svg(I("branch")).size(10).flex_none().text_color(t.dim))
           .child(div().font_family("Geist Mono").text_size(10).text_color(t.dim).max_w(88).truncate().child(branch))))
-        .when(Boolean(closed), (el) => el.child(this.action(t, `board-${space.id}`, this.m("board"), "Open the board", () => this.openBoard(space, closed), 12)))
         .when(dot, (el) => el.child(end().child(space.status === "working"
           ? div().size(5).rounded_full().flex_none().bg(t.working).loop("opacity", { from: 0.35, to: 1, period: 1300 })
           : div().size(5).rounded_full().flex_none().bg(t[space.status] ?? t.dim))))
-        // The last place stays taken, so the board button doesn't move when the pointer arrives.
-        .when(Boolean(closed) && !dot && !chevron, (el) => el.child(end()))
-        .when(chevron, (el) => el.child(this.action(t, `fold-${space.id}`, I(folded ? "chevron-right" : "chevron-down"), folded ? "Show what runs here" : "Hide what runs here", (cx) => this.fold(space.id, cx))));
+        .when(chevron, (el) => el.child(this.action(t, `fold-${space.id}`, I(folded ? "chevron-right" : "chevron-down"), folded ? "Show what runs here" : "Hide what runs here", (cx) => this.fold(space.id, cx))))
+        // Last, in the column the section headings' `+` and the rows' dots and arrows share.
+        .when(Boolean(closed), (el) => el.child(this.action(t, `board-${space.id}`, this.m("board"), "Open the board", () => this.openBoard(space, closed), 12)));
       return folded ? [head] : [head, ...rows];
     };
     const groups = this.sectors().map(([id, name]) => ({ id, name, own: list.filter((s) => this.sectorOf(s) === id) }));
