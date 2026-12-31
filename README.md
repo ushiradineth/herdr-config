@@ -197,19 +197,39 @@ unknown caller or failed caller lookup is refused:
 Answers may contain picks, text, or both. Omitted or empty answers count as skipped; an approval
 without a pick counts as no. The asker receives one message with every question and answer,
 including skips and the exact approval text. The original message stores `answers` and `answeredAt`.
-A failed delivery to a manager leaves it unchanged; answers for Jiyu enter its durable inbox as
-typed replies do. A typed reply, `factory answer`, a replacement set in that conversation, or an
-issue's Done, Reject or `home complete` closes the card with `closedAt`. An answered or closed card
-refuses another answer.
+The answer is stored before it is delivered, to a manager's mail or to Jiyu's inbox, as typed
+replies are. A typed reply, `factory answer`, a replacement set in that conversation, or an issue's
+Done, Reject or `home complete` closes the card with `closedAt`. An answered or closed card refuses
+another answer.
+
+## Messages to managers
+
+A message to a manager is stored in the project's state (`mail`, per manager) before it is typed
+into its terminal, and leaves only once `hc send` took it. This covers `factory tell`, `send`,
+`answer`, the person's chat and card answers on Home, notices about issues and another manager's
+finish. A manager that is working takes it; one at a permission prompt, starting or not running gets
+it later. The command succeeds either way and says which.
+`factory send <project>[/<manager>] "<text>"` is how managers write to each other. `hc send` still
+works, but keeps nothing.
+
+The person's words arrive as their own message, starting `From Home: the person`. All others start
+with whose they are, such as `From shop's manager:` or `From Jiyu:`. None carries an `<hc from>`
+tag.
+
+The process that delivers Jiyu's news also delivers this mail. It tries every few seconds while a
+running agent has something waiting, then ends; any `factory` command starts it again.
+`factory status` and `overview` show mail that has waited more than a minute. Delivery is at least
+once: a process killed between `hc send` and saving the state sends that message again. Messages
+from workers and reviewers are not kept.
 
 ## Who is calling
 
 `factory` identifies the caller from its parent processes once per run. Home actions, sector changes
-(including `--sector`), `allow`, `deny`, `chat`, `tell`, `raise`, `take`, `report`, `ask`, `answer`
-and `verdict` use that identity. Home and sectors are for the person and Jiyu; Home card answers and
-command approvals are for the person; chat is for the person and that project's managers. The other
-messaging commands keep their existing rights, but refuse an agent claiming another identity through
-`HC_TERMINAL_ID`, including clearing it to claim to be the person.
+(including `--sector`), `allow`, `deny`, `chat`, `tell`, `send`, `raise`, `take`, `report`, `ask`,
+`answer` and `verdict` use that identity. Home and sectors are for the person and Jiyu; Home card
+answers and command approvals are for the person; chat is for the person and that project's
+managers. The other messaging commands keep their existing rights, but refuse an agent claiming
+another identity through `HC_TERMINAL_ID`, including clearing it to claim to be the person.
 
 A direct child of Herdr.app is the person. When `herdr-core` is in the ancestry, only the nearest
 terminal reported by `hc` determines the caller; a shell without an agent is the person. An app
