@@ -32,9 +32,13 @@ const stack = globalThis[Symbol.for("factory-toast.stack")] ??= {
   now: null, seq: 0, spread: false, scroll: 0, guard: 0, over: null,
   // `moving`: cards on the way inside an old window. `held`: folded by scrolling, the mouse still there.
   moving: null, held: null, gesture: null, views: {},
+  // Whether the mouse is on the stack is the stack's to know, not a window's: windows get swapped under
+  // it. `away`: since when it is reported gone. `mouse`: where it last was on the stack.
+  away: null, mouse: { x: 0, y: 0 },
 };
-// A stack made before a reload may lack it.
+// A stack made before a reload may lack these.
 stack.views ??= {};
+stack.mouse ??= { x: 0, y: 0 };
 
 // Unique across restarts, as window keys must be.
 const next = () => (stack.seq = Math.max(Date.now(), stack.seq + 1));
@@ -90,11 +94,13 @@ function show() {
   stack.hovered.clear();
   stack.moving = null;
   if (!stack.items.length) {
-    Object.assign(stack, { now: null, spread: false, scroll: 0, guard: 0, over: null, held: null, drawn: {} });
+    Object.assign(stack, { now: null, spread: false, scroll: 0, guard: 0, over: null, held: null, away: null, drawn: {} });
     return shut(stack.stale.splice(0));
   }
   const layout = arrange(), { view, area, bar } = layout, mouse = window.mouse_position(), n = next();
   stack.over = under(layout, mouse);
+  // Off what is being replaced, the mouse has left. On it, only a smaller window takes it off.
+  if (!old || inside(mouse, rect(view, 0, old.height))) stack.mouse = mouse;
   const open = (part, bottom, height, width, framed) => {
     const { x, y } = rect(view, bottom, height, width, W - width);
     // `keep` brings it back after a layout switch.
@@ -106,7 +112,7 @@ function show() {
   const from = !old ? {} : area >= old.area || moving ? { ...stack.drawn } : null;
   // A single one wears Herdr's own frame, so it looks as a toast does.
   const framed = stack.items.length === 1;
-  stack.now = { n, area, height: area + bar, from, animate: false, framed, mouse, geometry: geometry(view), ids: [] };
+  stack.now = { n, area, height: area + bar, from, animate: false, framed, geometry: geometry(view), ids: [] };
   stack.now.ids.push(open("list", 0, area, W, framed));
   if (bar) stack.now.ids.push(open("clear", area, BAR, CLEAR_W, false));
 }
@@ -132,7 +138,7 @@ function move(cx) {
 }
 
 function fold() {
-  Object.assign(stack, { spread: false, scroll: 0, guard: 0, held: null });
+  Object.assign(stack, { spread: false, scroll: 0, guard: 0, held: null, away: null });
   for (const item of stack.items) item.left = Math.max(item.left, AT_LEAST);
 }
 
@@ -145,7 +151,7 @@ function collapse(cx) {
 
 // Back into the list; from a fold that is on its way, in the same windows if they still fit.
 function unfold(cx) {
-  Object.assign(stack, { spread: true, held: null });
+  Object.assign(stack, { spread: true, held: null, away: null });
   if (!stack.moving) return redraw(cx);
   const { area, bar } = arrange();
   if (area !== stack.now.area || area + bar !== stack.now.height) return show();
@@ -263,11 +269,12 @@ export default class FactoryToast extends View {
       cx.notify();
     }
     if (stack.spread) {
-      if (stack.moving) return;
       // Backstop for a window that opened or shrank away from the mouse, which never reports it leaving.
       const mouse = window.mouse_position();
-      const moved = mouse.x !== now.mouse.x || mouse.y !== now.mouse.y;
-      if (!stack.hovered.size && moved && !inside(mouse, rect(view, 0, now.height))) collapse(cx);
+      const moved = mouse.x !== stack.mouse.x || mouse.y !== stack.mouse.y;
+      const gone = !stack.moving && !stack.hovered.size && moved && !inside(mouse, rect(view, 0, now.height));
+      // A leave whose window was swapped before its wait was over ends here.
+      if (gone || (stack.away && time - stack.away >= TICK)) collapse(cx);
       return;
     }
     if (stack.held) {
@@ -288,17 +295,17 @@ export default class FactoryToast extends View {
     if (!this.current()) return;
     if (hovered) {
       stack.hovered.add(this.part);
+      stack.away = null;
       // Folded by scrolling, it stays so until the mouse has left.
       if (stack.spread || (stack.held?.on && stack.items.length > 1)) return;
       return unfold(cx);
     }
     stack.hovered.delete(this.part);
     if (stack.held && !inside(window.mouse_position(), rect(screen(), 0, arrange().area))) stack.held = null;
+    if (stack.hovered.size) return;
     // Not at once: the mouse may be on its way to "Clear all".
-    cx.timer.after(TICK, (cx) => {
-      if (!this.current() || !stack.spread || stack.hovered.size) return;
-      collapse(cx);
-    });
+    const away = (stack.away = Date.now());
+    cx.timer.after(TICK, (cx) => { if (this.current() && stack.spread && stack.away === away) collapse(cx); });
   }
 
   wheel(e, cx) {
