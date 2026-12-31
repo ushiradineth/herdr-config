@@ -130,11 +130,16 @@
                       "children": [
                         {
                           "id": "work-top",
-                          "type": "row",
+                          "type": "block",
                           "size": {
                             "px": 10
                           },
-                          "children": []
+                          "content": {
+                            "mod": "factory-status",
+                            "props": {
+                              "part": "header"
+                            }
+                          }
                         },
                         {
                           "id": "work-panes",

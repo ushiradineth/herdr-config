@@ -12,6 +12,41 @@ const machineOf = (address) => (address?.includes('/') ? address.split('/')[0] :
 const nameOf = (t) => t?.name || t?.program?.name || t?.address
 const activeTab = () => focused()?.tab ?? spaces().find((s) => s.active)?.tabs.find((x) => x.active)?.id ?? null
 
+export const managersOf = (project) => [{ id: 'manager', ...project.manager, title: project.manager?.title ?? 'Manager', question: project.question }, ...(project.managers ?? [])]
+
+/** Local managers, including before the factory status has finished loading. */
+export function managerOf(address) {
+  const t = terminals().find((t) => t.address === address && t.state === 'live')
+  if (!t || machineOf(address)) return null
+  const known = shared('factory.status')?.managers?.[address]
+  if (known) return known
+  const argv = t.argv ?? [], at = argv.findIndex((x) => x.endsWith('/.local/bin/factory'))
+  if (at < 0 || argv[at + 1] !== 'manager' || !argv[at + 2]) return null
+  const project = argv[at + 2], id = argv[at + 3] ?? 'manager'
+  return { project, id, chat: `${project}/${id}`, name: `${project[0].toUpperCase()}${project.slice(1)}'s ${id === 'manager' ? 'Manager' : id}` }
+}
+
+export function terminalChat(address) {
+  if (address && address === shared('factory.status')?.jiyu?.terminal) return { chat: 'jiyu', name: 'Jiyu' }
+  return managerOf(address)
+}
+
+/** The conversation actually in front, rather than Home's last remembered one. */
+export function chatInFront() {
+  const view = shared('factory.home.view'), pane = panes().find((p) => p.pane === view?.pane)
+  return centerShows() === 'work' && pane?.tab === activeTab() && (pane.zoomed || panes().filter((p) => p.tab === pane.tab).length === 1) ? view.id ?? null : null
+}
+
+/** Only an agent's own terminal in the work area gets the chat switch. */
+export function terminalInFront() {
+  const f = focused()
+  if (centerShows() !== 'work' || !f?.pane || f.shown || chatInFront()) return null
+  const pane = panes().find((p) => p.pane === f.pane && p.terminal === f.terminal)
+  if (!pane) return null
+  const chat = terminalChat(pane.terminal)
+  return chat ? { ...chat, terminal: pane.terminal } : null
+}
+
 export function here() {
   const space = spaces().find((s) => s.active)
   const f = focused()
@@ -19,7 +54,13 @@ export function here() {
   const all = terminals()
   const live = (address) => all.find((t) => t.address === address && t.state === 'live')
   const peeked = f && f.pane === null ? f.terminal : null
-  const kept = shared(VIEW)?.tab === tab ? shared(VIEW) : null
+  const chat = chatInFront(), manager = chat && Object.entries(shared('factory.status')?.managers ?? {}).find(([, m]) => m.chat === chat)
+  if (manager) {
+    const [address, m] = manager, t = live(address)
+    return { terminal: t?.address ?? null, name: m.name, parent: null, kept: true, tab, on: null, cwd: t?.cwd ?? m.cwd ?? shared(VIEW)?.cwd }
+  }
+  const keptView = shared(VIEW)
+  const kept = keptView?.tab === tab && !keptView.chat ? keptView : null
   const sub = live(peeked ?? f?.shown ?? kept?.terminal)
   if (sub?.cwd) return { terminal: sub.address, name: nameOf(sub), parent: sub.parent ?? null, kept: !peeked, tab, on: machineOf(sub.address), cwd: sub.cwd }
   // A task whose agent is gone still has its folder.
@@ -34,6 +75,14 @@ export function track() {
   const f = focused()
   if (!f || checking()) return
   const kept = shared(VIEW)
+  const chat = chatInFront(), manager = chat && Object.entries(shared('factory.status')?.managers ?? {}).find(([, m]) => m.chat === chat)
+  if (manager) {
+    const [terminal, m] = manager, live = terminals().find((t) => t.address === terminal && t.state === 'live')
+    const next = { tab: f.tab, terminal, name: m.name, cwd: live?.cwd ?? m.cwd ?? kept?.cwd, chat }
+    if (JSON.stringify(next) !== JSON.stringify(kept)) setShared(VIEW, next)
+    return
+  }
+  if (kept?.chat) { setShared(VIEW, null); return }
   const sub = f.pane === null && terminals().find((x) => x.address === f.terminal && x.parent)
   if (sub) {
     if (kept?.terminal !== sub.address || kept.tab !== f.tab) setShared(VIEW, { tab: f.tab, terminal: sub.address, name: nameOf(sub), parent: sub.parent, cwd: sub.cwd })
@@ -56,7 +105,8 @@ export function leave() {
 
 /** Shows an agent in the center: a sub-agent takes the place of the agent that started it. */
 export function showAgent(address, { terminal = false } = {}) {
-  if (!terminal && address && address === shared('factory.status')?.jiyu?.terminal) return run('factory-status.home')
+  const chat = !terminal && terminalChat(address)
+  if (chat) return run(`factory-status.home/chat/${chat.chat}`)
   const all = terminals()
   let top = address
   const seen = new Set()

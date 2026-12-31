@@ -4,8 +4,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
-import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, terminals, theme, watchFolder, window } from "herdr";
-import { showAgent } from "./where.js";
+import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { showAgent, managersOf, centerShows, showTerminal } from "./where.js";
 import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
 
 // What Home shows again: the last chat or issue opened, null once it is closed or gone. Never Life.
@@ -14,7 +14,6 @@ const FOLDED = "factory.home.folded";
 const DAY = 86400000;
 const HOUR = 3600000;
 const LEAD = "manager";
-const managersOf = (project) => [{ id: LEAD, ...project.manager, title: project.manager.title ?? "Manager", question: project.question }, ...(project.managers ?? [])];
 const agentOf = (task) => (task.status === "review" ? task.reviewer : task.status === "working" ? task.terminal : null);
 const isStuck = (agent) => ["blocked", "error"].includes(agent?.status);
 const isOpen = (task) => !task.archived && task.status !== "done";
@@ -155,7 +154,7 @@ export default class FactoryHome extends View {
       this.takeRequest(cx);
       this.syncLife(cx);
       this.syncThread(cx);
-      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" && Boolean(this.page && this.projects) && this.hasCenter(), life: this.open === "life" && this.hasCenter() };
+      const view = { pane: this.pane()?.pane ?? null, id: this.open, chat: this.open === "jiyu" && Boolean(this.page && this.projects) && this.hasCenter(), life: this.open === "life" && this.hasCenter() };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     });
     cx.spawn(async (cx) => {
@@ -812,7 +811,7 @@ export default class FactoryHome extends View {
     return v_flex().w_full().gap(9).p(12).rounded(8).bg(t.surface).border_1().border_color(t.blocked)
       .child(h_flex().w_full().gap(8).items_center().text_size(12.8).child(this.mark(t, project))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(`${project.project} · ${who}`))
-        .child(this.group(t, [[`home-terminal-${id}`, "Open its terminal", () => showAgent(id), { icon: "terminal" }], act("deny", "Deny", { icon: "reject" }), act("allow", "Allow", { icon: "accept", primary: true })])))
+        .child(this.group(t, [[`home-terminal-${id}`, "Open its terminal", () => showAgent(id, { terminal: true }), { icon: "terminal" }], act("deny", "Deny", { icon: "reject" }), act("allow", "Allow", { icon: "accept", primary: true })])))
       .when(Boolean(prompt.title) || prompt.marks.length > 0, (el) => el.child(h_flex().w_full().flex_wrap().gap(6).items_center().text_size(12)
         .when(Boolean(prompt.title), (el) => el.child(div().text_color(t.muted).child(prompt.title)))
         .children(prompt.marks.map((mark) => div().flex_none().px(6).py(1).rounded(5).border_1().border_color(t.blocked).text_size(11).text_color(t.blocked).child(mark)))))
@@ -868,7 +867,7 @@ export default class FactoryHome extends View {
     const questions = [], stuck = [], quiet = [];
     const agent = (id, project, who, x) => {
       const prompt = this.prompts.get(x.address)?.prompt;
-      return prompt ? this.approval(t, project, who, x, prompt) : this.line(t, `home-stuck-${id}`, () => showAgent(x.address)).child(this.dot(t, t.blocked))
+      return prompt ? this.approval(t, project, who, x, prompt) : this.line(t, `home-stuck-${id}`, () => showAgent(x.address, { terminal: true })).child(this.dot(t, t.blocked))
         .child(div().flex_none().text_color(t.foreground).child(`${project.project} · ${who}`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(x.report?.msg ?? (x.status === "error" ? "Hit an error" : "Needs you")));
     };
@@ -994,7 +993,9 @@ export default class FactoryHome extends View {
     const request = shared("factory.home.chat"), pane = this.pane();
     if (!request || pane && request.tab !== pane.tab) return;
     setShared("factory.home.chat", null);
-    this.navigate({ chat: request.id ?? shared(LAST) ?? null, tab: request.tab }, cx);
+    if (request.close && this.full) { this.full = null; cx.notify(); return; }
+    if (request.close && this.open === null) return;
+    this.navigate({ chat: request.close ? null : request.id ?? shared(LAST) ?? null, tab: request.tab }, cx);
   }
 
   navigate(target, cx) {
@@ -1025,7 +1026,19 @@ export default class FactoryHome extends View {
         let ready = false;
         if (pane && (!target.tab || pane.tab === target.tab)) {
           const zoomed = all.find((p) => p.tab === pane.tab && p.zoomed);
-          if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
+          if (!target.terminal && !pane.zoomed && all.filter((p) => p.tab === pane.tab).length > 1) {
+            // Prepare Home before selecting its tab, so the dashboard never flashes on the way back.
+            if (Date.now() - state.lastZoom > 500) {
+              run("pane.zoom", { pane: pane.pane });
+              state.lastZoom = Date.now();
+            }
+          } else if (!target.terminal && (focused()?.tab !== pane.tab || centerShows() !== "work")) {
+            const space = spaces().find((s) => s.tabs.some((t) => t.id === pane.tab));
+            if (space && !space.active) run("space.select", { id: space.id });
+            run("tab.select", { id: pane.tab });
+            run("pane.focus", { pane: pane.pane });
+            showTerminal();
+          } else if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
             if (target.terminal) showAgent(target.terminal, { terminal: true });
             else run("pane.focus", { pane: pane.pane });
           } else if (all.filter((p) => p.tab === pane.tab).length > 1 && (target.terminal ? Boolean(zoomed) : !pane.zoomed)) {
@@ -1238,22 +1251,26 @@ export default class FactoryHome extends View {
     return h_flex().id("home-close").size(28).flex_none().items_center().justify_center().rounded(7).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Close").on_click((_e, cx) => this.show(null, cx)).child(svg("mods/pane/close.svg").size(13));
   }
-  managerChat(t, x) {
+  managerHeader(t, x) {
     const life = x.id === "life", jiyu = x.id === "jiyu", terminal = life ? lifeTerminals().find(isLifeChat)?.address : jiyu ? this.page.jiyu : x.manager.terminal;
     const live = terminals().find((a) => a.address === terminal && a.state === "live");
-    const problem = (jiyu || life) && (!live ? "Not running" : isStuck(live) ? (life ? "Needs you" : live.report?.msg ?? "Needs permission") : "");
-    const tip = `Open ${life ? "Life" : "Jiyu"}'s terminal`;
-    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(16).pb(16).gap(14)
-      .child(h_flex().w_full().flex_none().gap(9).items_center().child(life ? svg("mods/factory-sidebar/life.svg").size(24).text_color(t.muted) : jiyu ? this.face(t) : this.mark(t, x.project))
+    const problem = !live ? "Not running" : isStuck(live) ? (life ? "Needs you" : live.report?.msg ?? "Needs permission") : "";
+    const tip = life ? "Open Life's terminal" : live?.program?.name ?? "Claude Code";
+    return h_flex().w_full().flex_none().gap(9).items_center().child(life ? svg("mods/factory-sidebar/life.svg").size(24).text_color(t.muted) : jiyu ? this.face(t) : this.mark(t, x.project))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.name))
-        .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `${tip}: ${problem}` : jiyu || life ? tip : "Open its terminal")
+        .when(!life, (el) => el.child(this.closer(t)))
+        .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `${tip}: ${problem}` : tip)
           .when(Boolean(problem), (el) => el.child(this.dot(t, t.blocked)))
-          .child(this.button(t, "home-chat-terminal", jiyu || life ? tip : "Open its terminal", (cx) => {
+          .child(this.button(t, "home-chat-terminal", problem ? `${tip}: ${problem}` : tip, (cx) => {
             if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
-            if ((jiyu || life) && terminal) this.navigate({ terminal }, cx);
-            else if (terminal) showAgent(terminal);
-          }, { icon: "terminal" })))
-        .when(!life, (el) => el.child(this.closer(t))))
+            if (live) this.navigate({ terminal }, cx);
+          }, { icon: "terminal" })));
+  }
+
+  managerChat(t, x) {
+    const life = x.id === "life";
+    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(life ? 16 : 0).pb(16).gap(14)
+      .when(life, (el) => el.child(this.managerHeader(t, x)))
       .child(this.conversation(t, x).flex_1())
       .when(life && Boolean(this.life.error || this.life.readError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.life.error || this.life.readError)))
       .child(this.writing(t, life ? this.life.input : this.replies.get(x.id), x.id));
@@ -1391,9 +1408,14 @@ export default class FactoryHome extends View {
       return h_flex().id("home-full").size_full().p(24).items_center().justify_center().bg(t.background).cursor_pointer()
         .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, open || empty ? 1500 : 420, 860));
     }
-    return h_flex().size_full().min_h(0).items_start().bg(t.background).text_color(t.foreground)
+    const content = h_flex().size_full().min_h(0).items_start().bg(t.background).text_color(t.foreground)
       .when(Boolean(open), (el) => el.child(this.chat(t, open)))
       .when(empty, (el) => el.child(this.nothing(t)))
       .child(open || empty ? root.w_2_5().flex_none().border_l_1().border_color(t.border) : root.flex_1().min_w(0));
+    return open && (open.manager || open.id === "jiyu")
+      ? v_flex().size_full().min_h(0).bg(t.background)
+        .child(div().w_full().flex_none().px(24).pt(16).pb(14).child(this.managerHeader(t, open)))
+        .child(content.flex_1())
+      : content;
   }
 }

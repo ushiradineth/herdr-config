@@ -2,10 +2,10 @@
 // request and the side panels. Quiet enough to read as a footnote. It also reads
 // the factory's state for the sidebar (shared "factory.status").
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window, machines } from "herdr";
-import { here, track, docs, closeDoc, showTerminal, leave } from "./where.js";
+import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window, machines, props } from "herdr";
+import { here, track, docs, closeDoc, showTerminal, leave, managersOf, terminalInFront, terminalChat } from "./where.js";
 import { prButton } from "./lib/remote.js";
 import { ACCENTS, withAccent } from "./lib/accent.js";
 import { chosen, elsewhere, leftAt, noted, restore, shownTab, stillThere } from "./history.js";
@@ -44,6 +44,10 @@ function find(node, id) {
 export default class FactoryStatus extends View {
   init(_props, cx) {
     if (checking()) return;
+    if (props()?.part === "header") {
+      cx.timer.every(100, (cx) => cx.notify());
+      return;
+    }
     this.history = [];
     this.sync(cx);
     cx.timer.every(100, (cx) => this.sync(cx));
@@ -62,13 +66,9 @@ export default class FactoryStatus extends View {
         const command = await nextCommand().catch(() => null);
         if (command === null) return;
         try {
-          // Cmd-W closes a page or file on show, then a sub-agent; only the terminal in front closes the session.
+          // Cmd-W closes the front view; managers return to their chat.
           if (command === "close") {
-            const shows = find(layout(), "main-stack")?.active;
-            if (shows === "viewer") closeDoc();
-            else if (shows !== "work") showTerminal();
-            else if (focused()?.shown) leave();
-            else this.closeTab();
+            this.closeFront();
           }
           if (command === "files" || command === "changes") this.togglePanel(command);
           if (command === "terminal") this.openTerminal();
@@ -91,6 +91,21 @@ export default class FactoryStatus extends View {
         }
       }
     });
+  }
+
+  closeFront() {
+    const shows = find(layout(), "main-stack")?.active, f = focused();
+    if (shows === "viewer") return closeDoc();
+    if (shows !== "work") return showTerminal();
+    const dashboard = panes().find((p) => p.mod === "factory-home" && p.tab === f?.tab);
+    if (dashboard && (dashboard.zoomed || panes().filter((p) => p.tab === dashboard.tab).length === 1)) {
+      setShared("factory.home.chat", { tab: dashboard.tab, close: true });
+      return;
+    }
+    if (f?.shown) return leave();
+    const chat = terminalInFront();
+    if (chat) return this.openHome(chat.chat);
+    this.closeTab();
   }
 
   // Home shows the chat or issue named, else what was open there last. Starts Jiyu if needed.
@@ -117,11 +132,15 @@ export default class FactoryStatus extends View {
   showHome(jiyu, id) {
     const pane = jiyu && panes().find((p) => p.terminal === jiyu);
     if (!pane || !terminals().some((x) => x.address === jiyu && x.state === "live")) return false;
+    const dashboard = panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
+    if (dashboard && id !== null) {
+      setShared("factory.home.chat", { tab: pane.tab, id });
+      return true;
+    }
     const space = spaces().find((s) => s.tabs.some((x) => x.id === pane.tab));
     if (space && !space.active) run("space.select", { id: space.id });
     run("tab.select", { id: pane.tab });
     showTerminal();
-    const dashboard = panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
     if (!dashboard && shared("factory.home.chat")?.tab !== pane.tab) {
       run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
     }
@@ -157,8 +176,11 @@ export default class FactoryStatus extends View {
 
   // Cmd-W on a terminal. What comes next is selected before the tab goes, so Herdr's neighbor never shows.
   closeTab() {
+    const tab = shownTab(), own = panes().filter((p) => p.tab === tab);
+    const chat = terminalInFront() ?? own.map((p) => terminalChat(p.terminal)).find(Boolean);
+    if (chat) return this.openHome(chat.chat);
     if (this.follow()) return;
-    const tab = shownTab(), space = spaces().find((s) => s.active);
+    const space = spaces().find((s) => s.active);
     // A space's last tab: Herdr asks first. A machine that is away: Herdr says why it can't. Both
     // leave the tab on show, and follow() goes back if it does go.
     const stays = !tab || space.tabs.length === 1 || (space.machine && machines().find((m) => m.name === space.machine)?.layout !== "ready");
@@ -224,8 +246,12 @@ export default class FactoryStatus extends View {
       const settings = await exec(`${home()}/.local/bin/factory`, ["config"], { timeout: 20000 });
       if (settings.code !== 0) return;
       const { roles = {}, sectors = {} } = JSON.parse(settings.stdout);
-      const models = {}, waits = [], logos = {}, sector = {}, questions = [];
+      const models = {}, waits = [], logos = {}, sector = {}, questions = [], managers = {};
       for (const p of this.projects) {
+        for (const m of managersOf(p)) if (m.terminal) {
+          const title = m.title ?? "Manager", name = title.toLowerCase().includes(p.project.toLowerCase()) ? title : `${p.project[0].toUpperCase()}${p.project.slice(1)}'s ${title}`;
+          managers[m.terminal] = { project: p.project, id: m.id, chat: `${p.project}/${m.id}`, name, cwd: p.repo, logo: p.logo ?? null, space: p.manager.space };
+        }
         if (p.sector && p.manager?.space) sector[p.manager.space] = p.sector;
         if (p.logo && p.manager?.space) logos[p.manager.space] = p.logo;
         for (const m of [{ ...p.manager, question: p.question }, ...(p.managers ?? [])]) {
@@ -253,7 +279,7 @@ export default class FactoryStatus extends View {
       }
       for (const thread of [page?.chat, ...(page?.issues.filter((x) => x.status !== "archived").map((x) => x.thread) ?? [])]) if (openCard(thread)) waits.push(null);
       const jiyu = await readTextFile(`${home()}/.local/state/factory/jiyu.json`).then(JSON.parse, () => null);
-      const next = { models, waits, logos, sectors, sector, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
+      const next = { models, waits, logos, sectors, sector, managers, picture: page?.picture ?? null, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
       if (JSON.stringify(next) !== JSON.stringify(shared("factory.status"))) setShared("factory.status", next);
       const asked = shared("factory.asked") ?? {};
       const view = shared("factory.home.view"), dashboard = panes().find((p) => p.pane === view?.pane);
@@ -357,6 +383,8 @@ export default class FactoryStatus extends View {
     track();
     const space = spaces().find((s) => s.active);
     const root = layout();
+    const top = find(root, "work-top"), height = terminalInFront() ? 68 : 10;
+    if (top && top.size?.px !== height) run("layout.resize", { id: "work-top", px: height });
     // Factory is a page over the session.
     const page = find(root, "main-stack")?.active === "factory" ? "factory" : null;
     const tab = space?.tabs.find((item) => item.active)?.id;
@@ -376,8 +404,24 @@ export default class FactoryStatus extends View {
     if (!checking() && JSON.stringify(now) !== JSON.stringify(shared("factory.here"))) setShared("factory.here", now);
   }
 
+  terminalHeader(t) {
+    const chat = terminalInFront();
+    if (!chat) return div();
+    const picture = chat.chat === "jiyu" ? shared("factory.status")?.picture : chat.logo;
+    const color = chat.chat === "jiyu" ? t.accent : t[shared("space.colors")?.[chat.space]] ?? t.raised;
+    const mark = picture ? image(picture).size(chat.project ? 16 : 24).when(Boolean(chat.project), (el) => el.rounded(4)).when(!chat.project, (el) => el.rounded_full())
+      : h_flex().size(chat.project ? 16 : 24).when(Boolean(chat.project), (el) => el.rounded(4)).when(!chat.project, (el) => el.rounded_full()).items_center().justify_center().bg(color).text_color(t.solid_foreground).text_size(chat.project ? 9.5 : 11).font_bold().child(chat.project ? chat.project[0].toUpperCase() : "J");
+    return h_flex().id("terminal-chat-header").size_full().px(34).pt(26).pb(14).gap(9).items_center().bg(t.background).text_color(t.foreground)
+      .child(mark)
+      .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(chat.name))
+      .child(h_flex().id("terminal-chat-switch").h(28).w(30).flex_none().items_center().justify_center().rounded(7).border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Chat")
+        .on_click(() => this.openHome(chat.chat)).child(svg("mods/factory-changes/icons/message-square.svg").size(14)));
+  }
+
   render(cx) {
     const t = theme(), root = layout();
+    if (props()?.part === "header") return this.terminalHeader(t);
     const panel = find(root, "panel"), body = find(root, "panel-body");
     const open = Boolean(panel && !panel.hidden);
     const repo = this.repo ?? {}, pr = repo.pr, folder = this.folder();
