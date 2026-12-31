@@ -139,6 +139,7 @@
                         {
                           "id": "work-panes",
                           "type": "block",
+                          "movable": false,
                           "padding": [
                             0,
                             10
@@ -156,15 +157,7 @@
                               },
                               "focus": {
                                 "width": 1,
-                                "color": "accent"
-                              },
-                              "header": {
-                                "content": {
-                                  "mod": "pane"
-                                },
-                                "height": 30,
-                                "position": "top",
-                                "reveal": "hover"
+                                "color": "border"
                               }
                             }
                           }
@@ -311,7 +304,7 @@
     "accent": {
       "kind": "choice",
       "label": "Accent color",
-      "description": "Buttons and the focused border. Custom asks for a hex color.",
+      "description": "Buttons. Custom asks for a hex color.",
       "default": "orange",
       "choices": [
         {

@@ -1210,7 +1210,7 @@ export default class FactoryHome extends View {
     const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);
     const error = this.draftError || this.error || this.loadError;
-    const body = v_flex().w_full().px(18).pt(32).pb(16).gap(22) /* the pane's title shows over the top on hover */;
+    const body = v_flex().w_full().px(18).pt(38).pb(16).gap(22);
     const life = open?.id === "life";
     let issues = null; // keeps to the bottom, whatever its place in the order
     if (life) {
