@@ -8,8 +8,8 @@
 // list. Herdr can't move or resize an open window, so a change opens a new one where it now belongs.
 // When that one would be smaller (folding, a removal), the cards first move inside the old window.
 //
-// Scrolling moves the cards with the fingers: down folds, up spreads again, one change per gesture. In a
-// list longer than the window, down shows older ones, so there it is up, from the newest end, that folds.
+// Scrolling moves the cards with the fingers: down folds, up spreads again, one change per gesture. A
+// list longer than the window only scrolls.
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -21,7 +21,8 @@ const DOT = { error: "blocked", warning: "working", success: "done", info: "acce
 const W = 340, H = 72, EDGE = 16, GAP = 8;
 const STEP = H + GAP, BAR = 32, CLEAR_W = 72;
 const TICK = 100, SETTLE = 30, MOTION = 200, GUARD = 500, AT_LEAST = 2000;
-// A scroll after a pause this long is a new gesture; momentum comes without pauses.
+// Without phases (a mouse wheel), a scroll after a pause this long is a new gesture; so is one after a
+// trackpad gesture has ended and its momentum, which comes without pauses, is over.
 const GESTURE = 250;
 
 // Memory only: what a notification says never goes to a file.
@@ -304,17 +305,22 @@ export default class FactoryToast extends View {
     cx.stop_propagation();
     if (!this.current()) return;
     const time = Date.now();
-    if (e.touch_phase === "started" || !stack.gesture || time - stack.gesture.at > GESTURE) stack.gesture = { does: null };
+    const last = stack.gesture, phase = e.touch_phase;
+    // While the fingers are down (`open`), a rest doesn't end the gesture. Only a wheel reports lines.
+    if (phase === "started" || !last || ((!last.open || e.delta_lines) && time - last.at > GESTURE)) {
+      stack.gesture = { does: null, open: false };
+    }
     const gesture = stack.gesture, dy = e.delta.y, n = stack.items.length;
     gesture.at = time;
+    if (phase === "started") gesture.open = true;
+    else if (phase === "ended" || phase === "cancelled") gesture.open = false;
     if (n < 2 || !dy || Math.abs(dy) < Math.abs(e.delta.x)) return;
     const view = screen();
     // What a gesture does is settled where it starts.
     if (!gesture.does) {
-      const long = n * STEP - GAP > room(view, BAR), folds = long ? dy < 0 : dy > 0;
-      if (!stack.spread) gesture.does = folds ? "nothing" : "spread";
-      else if (folds && !(long && stack.scroll)) gesture.does = "fold";
-      else gesture.does = long ? "scroll" : "nothing";
+      if (!stack.spread) gesture.does = dy < 0 ? "spread" : "nothing";
+      else if (n * STEP - GAP > room(view, BAR)) gesture.does = "scroll";
+      else gesture.does = dy > 0 ? "fold" : "nothing";
     }
     if (gesture.does === "scroll") {
       if (!stack.spread) return;
@@ -366,8 +372,9 @@ export default class FactoryToast extends View {
         .child("Clear all"));
     }
     const { area, framed, from, animate } = stack.now;
-    const drawn = {};
-    const children = this.picture().map(({ item, bottom, left, width, full, content, opacity = 1 }) => {
+    const picture = this.picture(), drawn = {};
+    this.shown = Object.fromEntries(picture.map((card) => [card.item.id, card]));
+    const children = picture.map(({ item, bottom, left, width, full, content, opacity = 1 }) => {
       if (opacity) drawn[item.id] = { item, bottom, left, width, full };
       const el = this.card(t, item, content, framed)
         .absolute().left(left).top(area - H - bottom).opacity(opacity);
@@ -377,8 +384,6 @@ export default class FactoryToast extends View {
       return el;
     });
     stack.drawn = drawn;
-    // What a move starts from.
-    if (!stack.moving) this.last = drawn;
     return root.relative().children(children);
   }
 
@@ -393,13 +398,13 @@ export default class FactoryToast extends View {
         return { ...at, item: card.item, full: card.full, content: card.full || Boolean(was?.full) };
       });
     }
-    const last = this.last ?? {}, stays = new Set(cards.map((card) => card.item.id));
-    const was = Object.values(last).map((card) => ({ ...card, content: card.full }));
-    const next = cards.map((card) => ({ ...card, content: card.full || Boolean(last[card.item.id]?.full) }));
+    // What was on screen when this move began, part of the way through one that it replaces included.
+    const start = (moving.start ??= this.shown ?? {}), stays = new Set(cards.map((card) => card.item.id));
+    const next = cards.map((card) => ({ ...card, content: card.full || Boolean(start[card.item.id]?.full) }));
     // First as it was, with what comes in still clear; then as it will be, with what goes fading where it is.
     const [shown, faded] = moving.moved
-      ? [next, was.filter((card) => !stays.has(card.item.id))]
-      : [was, next.filter((card) => !last[card.item.id])];
+      ? [next, Object.values(start).filter((card) => !stays.has(card.item.id))]
+      : [Object.values(start), next.filter((card) => !start[card.item.id])];
     return [...shown, ...faded.map((card) => ({ ...card, opacity: 0 }))].sort((a, b) => a.item.id - b.item.id);
   }
 
