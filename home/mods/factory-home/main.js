@@ -1213,7 +1213,10 @@ export default class FactoryHome extends View {
     const body = v_flex().w_full().px(18).pt(32).pb(16).gap(22) /* the pane's title shows over the top on hover */;
     const life = open?.id === "life";
     let issues = null; // keeps to the bottom, whatever its place in the order
-    if (life) body.child(this.today(t));
+    if (life) {
+      const today = this.today(t);
+      if (today) body.child(today);
+    }
     if (!life && error) body.child(div().w_full().whitespace_normal().text_size(12).text_color(t.blocked).child(error));
     if (!life && this.page && this.projects) {
       const live = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));

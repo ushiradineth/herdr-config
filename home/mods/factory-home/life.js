@@ -44,10 +44,10 @@ export class LifeToday {
     const ticket = this.running = { session: this.session, at: Date.now(), expired: false };
     this.next = ticket.at + 300000;
     try {
-      const r = await exec(lifeCommand(), ["widget", "today"], { timeout: 15000 });
+      const r = await exec(lifeCommand(), ["widget", "today"], { timeout: 15000 }).catch(() => null);
       if (ticket.session !== this.session || ticket.expired || this.day !== dayOf(Date.now())) return;
       if (Date.now() - ticket.at >= 15000) { this.state = "failed"; return; }
-      if (r.code !== 0 && r.code !== 1 && !r.stdout.trim()) {
+      if (!r || r.code !== 0 && !r.stdout.trim()) {
         this.items = null; this.state = "off"; return;
       }
       if (r.code !== 0 && r.code !== 1) throw new Error();
@@ -59,14 +59,21 @@ export class LifeToday {
         if (data.error === "off") this.items = null;
         return;
       }
-      if (r.code !== 0 || !Number.isFinite(data.dataAt) || !Array.isArray(data.items)) throw new Error();
-      if (dayOf(data.dataAt) !== this.day) { this.items = null; this.state = "failed"; return; }
-      const items = data.items.slice(0, 5).map((item) => {
+      const dataAt = data.dataAt ?? data.at;
+      if (r.code !== 0 || !Number.isFinite(dataAt) || !Array.isArray(data.items)) throw new Error();
+      if (dayOf(dataAt) !== this.day) { this.items = null; this.state = "failed"; return; }
+      const items = [];
+      for (const item of data.items) {
         if (!item || typeof item.title !== "string" || typeof item.detail !== "string" || typeof item.allDay !== "boolean"
-          || !Number.isFinite(item.when) || !Number.isFinite(item.end)) throw new Error();
-        return { title: oneLine(item.title), detail: oneLine(item.detail), when: item.when, end: item.end, allDay: item.allDay };
-      });
-      this.items = items.filter((item) => item.end > Date.now());
+          || !Number.isFinite(item.when) || item.end !== null && !Number.isFinite(item.end)) continue;
+        const when = new Date(item.when);
+        const end = item.end ?? (item.allDay
+          ? new Date(when.getFullYear(), when.getMonth(), when.getDate() + 1).getTime() : item.when + 3600000);
+        if (end <= Date.now() || !Number.isFinite(end)) continue;
+        items.push({ title: oneLine(item.title), detail: oneLine(item.detail), when: item.when, end, allDay: item.allDay });
+        if (items.length === 5) break;
+      }
+      this.items = items;
       this.state = "items";
     } catch { if (ticket.session === this.session && !ticket.expired) this.state = "failed"; }
     finally { if (this.running === ticket) this.running = null; }
