@@ -54,7 +54,7 @@ function showTerminalAt(address) {
   showAgent(address);
   showWork();
 }
-const goLife = (cx) => cx.spawn((cx) => openLife(cx, showTerminalAt));
+const goLife = (cx) => cx.spawn((cx) => openLife(cx, () => run("factory-status.life")));
 
 // Home is Jiyu's space; the status bar goes there, or starts Jiyu.
 const showHome = () => run("factory-status.home");
@@ -210,7 +210,8 @@ export default class FactorySidebar extends View {
 
   navPart(t, compact) {
     const onBoard = stack()?.active === "factory", space = shared("factory.status")?.jiyu?.space;
-    const jiyu = this.jiyu(), atHome = !onBoard && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
+    const homeView = shared("factory.home.view"), lifeChat = homeView?.life && panes().some((p) => p.pane === homeView.pane && spaces().some((s) => s.active && s.tabs.some((t) => t.active && t.id === p.tab)));
+    const jiyu = this.jiyu(), atHome = !onBoard && !lifeChat && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
     const board = () => { if (!onBoard) run("layout.select", { stack: "main-stack", child: "factory" }); };
     // Questions and stuck agents; the status bar reads them from the factory.
     const status = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x.status]));
@@ -220,7 +221,7 @@ export default class FactorySidebar extends View {
       .when(Boolean(jiyu?.status), (el) => el.child(end().child(div().size(5).rounded_full().bg(t[jiyu.status] ?? t.dim))));
     const more = () => run("mod.open", { name: "factory-more" });
     const lives = this.hasLife ? lifeTerminals() : [];
-    const life = lives[0]?.status, lifeOn = stack()?.active === "work" && lives.some((x) => x.address === here().terminal);
+    const life = lives[0]?.status, lifeOn = stack()?.active === "work" && (lifeChat || lives.some((x) => x.address === here().terminal));
     const dot = () => life === "working"
       ? div().size(5).rounded_full().flex_none().bg(t.working).loop("opacity", { from: 0.35, to: 1, period: 1300 })
       : div().size(5).rounded_full().flex_none().bg(t[life] ?? t.dim);

@@ -36,7 +36,7 @@ async function terminal(address) {
   return r.code === 0 ? JSON.parse(r.stdout) : null;
 }
 
-// Starts `life` in a tab of Jiyu's space, or of its own, and shows it.
+// Starts `life` in a tab of Jiyu's space, or of its own, then opens the requested view.
 async function start(cx, show, args) {
   const jiyu = shared("factory.status")?.jiyu?.space;
   const own = !spaces().some((s) => s.id === jiyu);
@@ -76,7 +76,7 @@ function refused(said) {
   const step = Object.entries(REMEDIES).find(([sentence]) => said.endsWith(sentence))?.[1] ?? null;
   offered = step;
   openOverlay({ mod: "confirm", kind: "dialog", width: 380, height: 170, props: {
-    title: step ? `Run life ${step}?` : "Life", detail: said,
+    title: step ? `Run life ${step}?` : "Life", detail: step ? `Life needs ${step}.` : "Life couldn’t start.",
     command: { name: `factory-sidebar.life-${step ?? "seen"}` },
   } });
 }
@@ -98,10 +98,10 @@ export async function openLife(cx, show, args = ["--continue"]) {
     // Closed by the person, or quit: nothing to say.
     if (end?.reason !== "exited" || !end.exit_code) return;
     ended.add(address);
+    // Once Claude has reported status, an exit belongs to the session, not the launcher.
+    if (end.reported && (args.length === 0 || args[0] === "--continue")) return;
     const said = (await hc(["read", address])).stdout.trim().split("\n").pop();
     const fresh = args[0] === "--continue" && said.includes(NOTHING_TO_CONTINUE);
-    // A chat that reported its status got past the launcher, so this is no refusal.
-    if (!fresh && end.reported && (args.length === 0 || args[0] === "--continue")) return;
     await hc(["rm", address]);
     if (fresh) return openLife(cx, show, []);
     refused(said);

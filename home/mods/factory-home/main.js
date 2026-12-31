@@ -4,8 +4,9 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
-import { appHome, checking, exec, focused, home, panes, readTextFile, run, shared, setShared, terminals, theme, watchFolder, window } from "herdr";
+import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, terminals, theme, watchFolder, window } from "herdr";
 import { showAgent } from "./where.js";
+import { LifeChat, deliver, lifeTerminals, PREPARE } from "./life.js";
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -115,11 +116,14 @@ export default class FactoryHome extends View {
     this.full = null; // the picture shown large over the page
     this.previewed = null; // the paths it last ran for; none yet, so the first run clears old copies // the pictures those were made for
     this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text]);
+    this.life = new LifeChat();
+    this.life.input.send = (cx) => this.sendLife(cx);
     if (checking()) return;
     this.takeRequest(cx);
     cx.timer.every(100, (cx) => {
       this.takeRequest(cx);
-      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu" };
+      this.syncLife(cx);
+      const view = { pane: this.pane()?.pane ?? null, chat: this.open === "jiyu", life: this.open === "life" && this.hasCenter() };
       if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
     });
     cx.spawn(async (cx) => {
@@ -143,6 +147,9 @@ export default class FactoryHome extends View {
   }
 
   close() {
+    this.closed = true;
+    this.life.leave();
+    this.life.input.release?.();
     for (const input of [...this.replies.values(), this.newIssue, ...[...this.cards.values()].flatMap((c) => c.inputs)]) input.release?.();
     if (!checking()) return this.saveDrafts();
   }
@@ -180,12 +187,12 @@ export default class FactoryHome extends View {
           this.restoredNew = true;
           if (!this.edited.has("new") && this.drafts.new) { this.newIssue.set_value(this.drafts.new); this.unsent.add("new"); }
         }
-        if (said(this.page) !== before) this.toNewest(cx);
-        else if (typeof this.open === "number") this.keepBottom(cx);
         if (!this.shown()) this.open = "jiyu";
         this.markRead();
         this.prepareAnswers();
         this.prepareCards();
+        if (said(this.page) !== before && this.open !== "life") this.toNewest(cx);
+        else if (typeof this.open === "number") this.keepBottom(cx);
         this.preview(cx);
         this.keepDrafts();
         this.loadError = "";
@@ -194,17 +201,61 @@ export default class FactoryHome extends View {
     });
   }
 
-  // Rows can only be scrolled to once they are drawn.
   toNewest(cx) {
-    cx.timer.after(60, (cx) => { if (this.newest >= 0) this.thread.scroll_to_item(this.newest); cx.notify(); });
+    const x = this.page && this.projects && this.shown();
+    if (x) {
+      this.newest = this.conversationRows(theme(), x).length - 1;
+      if (this.newest >= 0) this.thread.scroll_to_item(this.newest);
+    }
+    cx.notify();
   }
 
   keepBottom(cx) {
-    const y = this.thread.offset().y, open = this.open;
+    const y = this.thread.offset().y;
     if (y + this.thread.viewport_size().height < this.thread.content_size().height - 1) return;
-    cx.timer.after(60, (cx) => {
-      if (this.open !== open || this.thread.offset().y !== y) return;
-      if (this.newest >= 0) this.thread.scroll_to_item(this.newest);
+    this.toNewest(cx);
+  }
+
+  syncLife(cx) {
+    const pane = this.pane();
+    const find = (node) => node?.id === "main-stack" ? node : (node?.children ?? []).map(find).find(Boolean);
+    const visible = this.open === "life" && !this.navigation?.target.terminal && this.hasCenter() && pane?.tab === focused()?.tab && find(layout())?.active === "work";
+    if (!visible) {
+      if (this.life.active) { this.life.leave(); cx.notify(); }
+      return;
+    }
+    if (!this.life.active) {
+      this.life.active = true;
+      cx.spawn(async () => { await exec("/bin/sh", ["-c", PREPARE, "sh", `${home()}/.local/state/life/outbox`]).catch(() => {}); });
+    }
+    if (Date.now() - (this.life.polled ?? 0) < 750) return;
+    this.life.polled = Date.now();
+    cx.spawn(async (cx) => {
+      const changed = await this.life.read();
+      if (!this.life.active) return;
+      if (changed) this.toNewest(cx);
+      cx.notify();
+    });
+  }
+
+  sendLife(cx) {
+    const life = this.life, written = life.input.value(), text = written.trim(), terminal = lifeTerminals()[0];
+    if (!text || life.sending || !life.active) return;
+    if (!terminal || isStuck(terminal)) { life.error = terminal ? "Answer in Life’s terminal." : "Life isn’t running."; cx.notify(); return; }
+    const pending = { by: "person", text, at: Date.now(), pending: true, seen: new Set(life.thread.map((m) => m.uuid ?? m.at)) };
+    life.pending.push(pending); life.sending = true; life.error = "";
+    this.toNewest(cx);
+    cx.spawn(async (cx) => {
+      const sent = await deliver(terminal.address, text);
+      life.sending = false;
+      if (this.closed) return;
+      if (sent) {
+        if (life.input.value() === written) life.input.set_value("");
+      } else {
+        life.pending = life.pending.filter((m) => m !== pending);
+        if (life.active) life.error = "Couldn’t send. Try again.";
+      }
+      if (life.active) { await life.read(); this.toNewest(cx); }
       cx.notify();
     });
   }
@@ -269,6 +320,7 @@ export default class FactoryHome extends View {
   }
 
   replyTarget(key) {
+    if (key === "life") return null;
     return JSON.parse(this.drafts[`reply/${key}`] ?? "null");
   }
 
@@ -538,6 +590,7 @@ export default class FactoryHome extends View {
 
   // The chat with a manager, in the shape of an issue. Its last word from the manager is new until the person opens it.
   chatWith(key) {
+    if (key === "life") return { id: key, name: "Life", thread: [...this.life.thread, ...this.life.pending] };
     if (key === "jiyu") {
       const thread = this.page.chat ?? [], last = thread.at(-1);
       return { id: key, name: "Jiyu", thread, asks: openCard(thread), fresh: last?.by === "jiyu" && last.at > (this.page.read?.jiyu ?? 0) };
@@ -606,7 +659,8 @@ export default class FactoryHome extends View {
 
   // What stuck agents ask, read once for each time they get stuck.
   readPrompts(cx) {
-    const stuck = terminals().filter((x) => x.state === "live" && isStuck(x)), now = new Set(stuck.map((x) => x.address));
+    const privateTerminals = new Set(lifeTerminals().map((x) => x.address));
+    const stuck = terminals().filter((x) => x.state === "live" && isStuck(x) && !privateTerminals.has(x.address)), now = new Set(stuck.map((x) => x.address));
     for (const address of this.prompts.keys()) if (!now.has(address)) this.prompts.delete(address);
     for (const x of stuck) {
       const asks = `${x.status_ms} ${x.report?.msg}`;
@@ -684,6 +738,7 @@ export default class FactoryHome extends View {
 
   // Jiyu took this issue and is working right now.
   isOn(x) {
+    if (x.id === "life") return lifeTerminals().some((a) => a.status === "working");
     if (x.manager) return x.thread.at(-1)?.by === "person" && terminals().some((a) => a.address === x.manager.terminal && a.status === "working");
     if (x.id === "jiyu") return this.page.on === "jiyu" && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
     return this.page.on === x.id && !x.hold && !x.summary && terminals().some((a) => a.address === this.page.jiyu && a.status === "working");
@@ -746,6 +801,7 @@ export default class FactoryHome extends View {
   }
 
   navigate(target, cx) {
+    if (target.terminal || target.chat !== "life") this.life.leave();
     if (!target.terminal) {
       this.hoveredMessage = null;
       this.open = target.chat;
@@ -781,7 +837,7 @@ export default class FactoryHome extends View {
         if (state.ready >= 2) {
           this.navigation = null;
           if (!target.terminal) {
-            this.replies.get(this.open)?.focus();
+            (this.open === "life" ? this.life.input : this.replies.get(this.open))?.focus();
             cx.timer.after(300, () => this.markRead());
           }
           cx.notify();
@@ -812,7 +868,7 @@ export default class FactoryHome extends View {
     const target = this.replyTarget(key);
     const row = h_flex().w_full().flex_none().gap(8).items_end()
       .child(Textarea.new(input).token(({ token, range, line_height }) => this.pill(t, token.id, `Image ${input.tokens().filter((x) => x.range.start <= range.start).length}`, line_height)).on_token_click(({ token }, cx) => this.enlarge(token.id, cx)).flex_1().min_w(0).min_h(32).px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
-      .when(this.unsent.has(key), (el) => el.child(this.button(t, `home-send-${key}`, "Send", (cx) => input.send(cx), { primary: true, icon: "send" }).size(32)));
+      .when(key === "life" ? Boolean(input.value().trim()) : this.unsent.has(key), (el) => el.child(this.button(t, `home-send-${key}`, "Send", (cx) => input.send(cx), { primary: true, icon: "send", off: key === "life" && this.life.sending ? "Sending" : "" }).size(32)));
     return v_flex().w_full().flex_none().gap(4)
       .on_key_down((e, cx) => { if (e.key === "escape" && this.replyTarget(key)) { this.setReplyTarget(key, null, cx); cx.stop_propagation(); } })
       .when(Boolean(target), (el) => el.child(h_flex().w_full().min_w(0).gap(6).items_center().text_size(11.5).text_color(t.dim)
@@ -843,8 +899,9 @@ export default class FactoryHome extends View {
 
   // Like a chat: Jiyu on the left, the person on the right, what happened in between. Messages in a row from one side
   // sit together, with Jiyu's picture at the last. The time shows where the talk picks up again.
-  conversation(t, x) {
-    const me = home().split("/").filter(Boolean).pop() ?? "You", messages = x.manager || x.id === "jiyu" ? x.thread : [x, ...x.thread];
+  conversationRows(t, x) {
+    const privateChat = x.id === "life";
+    const me = home().split("/").filter(Boolean).pop() ?? "You", messages = x.manager || x.id === "jiyu" || privateChat ? x.thread : [x, ...x.thread];
     const transcripts = messages.filter((m) => m.questions && m.answers).map((m) => ({ pattern: this.cardReplyPattern(m), at: m.answeredAt }));
     const all = messages.filter((m) => {
       if (m.by !== "person") return true;
@@ -853,7 +910,7 @@ export default class FactoryHome extends View {
       transcripts.splice(i, 1);
       return false;
     });
-    const face = () => (x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
+    const face = () => (privateChat ? svg("mods/factory-sidebar/life.svg").size(24).flex_none().text_color(t.muted) : x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
     const middle = () => h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
     const rows = [], messageRows = new Map();
     all.forEach((m, i) => {
@@ -867,8 +924,9 @@ export default class FactoryHome extends View {
       if (late) rows.push(middle().text_size(11).text_color(t.dim).child(sentAt(m.at)));
       const mine = m.by === "person", first = late || side(all[i - 1]) !== m.by, last = side(all[i + 1]) !== m.by || pause(m, all[i + 1]);
       messageRows.set(m.at, rows.length);
-      const inline = Boolean(m.text.match(PASTED)), said = m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = m.text.split("\n").filter(isPicture);
+      const inline = !privateChat && Boolean(m.text.match(PASTED)), said = privateChat ? m.text : m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = privateChat ? [] : m.text.split("\n").filter(isPicture);
       const bubble = v_flex().when(Boolean(m.questions), (el) => el.w_full()).max_w(680).min_w(0).gap(8).px(13).py(7).rounded(17).bg(mine ? t.selected : t.background).border_1().border_color(mine ? t.selected : t.border).text_size(12.8).text_color(t.foreground)
+        .when(Boolean(m.pending), (el) => el.opacity(0.5))
         .when(!first, (el) => (mine ? el.rounded_tr(5) : el.rounded_tl(5))).when(!last, (el) => (mine ? el.rounded_br(5) : el.rounded_bl(5)))
         .when(Boolean(m.to), (el) => el.child(div().id(`home-quote-${x.id}-${m.at}`).w_full().min_w(0).truncate().text_size(11.5).text_color(t.dim)
           .when(all.some((old) => !old.event && old.at === m.to.at), (el) => el.cursor_pointer().on_click((_e, cx) => {
@@ -877,7 +935,7 @@ export default class FactoryHome extends View {
         .when(Boolean(m.questions), (el) => el.child(this.questionCard(t, m)))
         .when(!m.questions && Boolean(said), (el) => el.child(inline ? this.withPictures(t, `${x.id}-${i}`, said) : TextView.markdown(`home-issue-${x.id}-${i}`, lines(said)).raw_html(false).selectable(true)))
         .children((m.questions ? [] : pictures).map((file, n) => this.picture(t, file, 640, 420, `home-picture-${x.id}-${i}-${n}`)));
-      const id = `home-message-${x.id}-${m.at}`, canReply = !m.questions && !x.summary && this.replies.has(x.id);
+      const id = `home-message-${x.id}-${m.at}`, canReply = !privateChat && !m.questions && !x.summary && this.replies.has(x.id);
       const action = div().w(36).flex_none().when(canReply && this.hoveredMessage === id, (el) => el.child(div().id(`${id}-reply`).text_size(11).text_color(t.dim).cursor_pointer()
         .on_click((_e, cx) => { this.setReplyTarget(x.id, m, cx); this.replies.get(x.id).focus(); }).child("Reply")));
       const content = h_flex().when(!mine, (el) => el.flex_1()).min_w(0).max_w(720).gap(4).items_center().children(mine ? [action, bubble] : [bubble, action]);
@@ -885,13 +943,15 @@ export default class FactoryHome extends View {
         : h_flex().w_full().mt(first ? 6 : 0).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(content))
         .id(id).on_hover((over, cx) => { this.hoveredMessage = over ? id : this.hoveredMessage === id ? null : this.hoveredMessage; cx.notify(); }));
     });
-    if (!x.manager && x.id !== "jiyu") rows.push(...this.issueWork(t, x));
+    if (!x.manager && x.id !== "jiyu" && !privateChat) rows.push(...this.issueWork(t, x));
     if (this.isOn(x)) rows.push(h_flex().w_full().mt(6).gap(8).items_end().child(face())
       .child(h_flex().h(34).px(13).gap(4).items_center().rounded(17).border_1().border_color(t.border).text_size(16).text_color(t.muted)
         .children([0, 1, 2].map((i) => div().w(7).flex_none().frames([0, 1, 2, 3].map((n) => (n === i ? "•" : "·")), 260)))));
-    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(rows.map((row, i) => i === rows.length - 1
-      ? div().id(`home-newest-${x.id}-${i}`).w_full().flex_none().on_size_change(() => { this.newest = i; }).child(row)
-      : row.flex_none()));
+    return rows;
+  }
+
+  conversation(t, x) {
+    return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(3).overflow_y_scroll().track_scroll(this.thread).children(this.conversationRows(t, x).map((row) => row.flex_none()));
   }
 
   issueWork(t, x) {
@@ -938,7 +998,7 @@ export default class FactoryHome extends View {
 
   // The buttons that change an issue sit at the top, away from Send. A decision waits until the text box is empty.
   chat(t, x) {
-    if (x.manager || x.id === "jiyu") return this.managerChat(t, x);
+    if (x.manager || x.id === "jiyu" || x.id === "life") return this.managerChat(t, x);
     const id = String(x.id), [label, color] = this.standing(t, x), done = x.status === "complete", reply = this.replies.get(x.id);
     const off = this.unsent.has(x.id) ? "Send or clear your reply first" : "";
     const act = (name, text, options) => [`home-${name}-${id}`, text, (cx) => this.act(["home", name, id], cx), { icon: name, ...options }];
@@ -966,22 +1026,24 @@ export default class FactoryHome extends View {
           .tooltip("Close").on_click((_e, cx) => this.show(null, cx)).child(svg("mods/pane/close.svg").size(13));
   }
   managerChat(t, x) {
-    const jiyu = x.id === "jiyu", terminal = jiyu ? this.page.jiyu : x.manager.terminal;
+    const life = x.id === "life", jiyu = x.id === "jiyu", terminal = life ? lifeTerminals()[0]?.address : jiyu ? this.page.jiyu : x.manager.terminal;
     const live = terminals().find((a) => a.address === terminal && a.state === "live");
-    const problem = jiyu && (!live ? "Not running" : isStuck(live) ? (live.report?.msg ?? "Needs permission") : "");
+    const problem = (jiyu || life) && (!live ? "Not running" : isStuck(live) ? (life ? "Needs you" : live.report?.msg ?? "Needs permission") : "");
+    const tip = `Open ${life ? "Life" : "Jiyu"}'s terminal`;
     return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(38).pb(16).gap(14)
-      .child(h_flex().w_full().flex_none().gap(9).items_center().child(jiyu ? this.face(t) : this.mark(t, x.project))
+      .child(h_flex().w_full().flex_none().gap(9).items_center().child(life ? svg("mods/factory-sidebar/life.svg").size(24).text_color(t.muted) : jiyu ? this.face(t) : this.mark(t, x.project))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.name))
-        .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `Open Jiyu's terminal: ${problem}` : jiyu ? "Open Jiyu's terminal" : "Open its terminal")
+        .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `${tip}: ${problem}` : jiyu || life ? tip : "Open its terminal")
           .when(Boolean(problem), (el) => el.child(this.dot(t, t.blocked)))
-          .child(this.button(t, "home-chat-terminal", jiyu ? "Open Jiyu's terminal" : "Open its terminal", (cx) => {
+          .child(this.button(t, "home-chat-terminal", jiyu || life ? tip : "Open its terminal", (cx) => {
             if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
-            if (jiyu && terminal) this.navigate({ terminal }, cx);
+            if ((jiyu || life) && terminal) this.navigate({ terminal }, cx);
             else if (terminal) showAgent(terminal);
           }, { icon: "terminal" })))
-        .when(!jiyu, (el) => el.child(this.closer(t))))
+        .when(!jiyu && !life, (el) => el.child(this.closer(t))))
       .child(this.conversation(t, x).flex_1())
-      .child(this.writing(t, this.replies.get(x.id), x.id));
+      .when(life && Boolean(this.life.error || this.life.readError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.life.error || this.life.readError)))
+      .child(this.writing(t, life ? this.life.input : this.replies.get(x.id), x.id));
   }
 
   // Every manager, to start a chat with.
