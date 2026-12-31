@@ -1068,7 +1068,7 @@ export default class FactoryHome extends View {
         if (this.finished.has(x.id)) this.finished.delete(x.id); else this.finished.add(x.id);
         cx.notify();
       }).child(`${done.length} ${done.length === 1 ? "task" : "tasks"} done`)];
-      if (x.status !== "complete" && this.finished.has(x.id)) finished.push(...done.map(({ task, group }) => row(task, group)));
+      if (this.finished.has(x.id)) finished.push(...done.map(({ task, group }) => row(task, group)));
       rows.push({ at: done.reduce((latest, item) => item.at == null ? latest : Math.max(latest ?? item.at, item.at), undefined), rows: finished });
     }
     return rows;
