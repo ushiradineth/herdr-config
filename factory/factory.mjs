@@ -143,11 +143,16 @@ function questionMessage(words, values, max, what = "A message") {
   const questions = checkedQuestions(values.questions);
   return { text: [intro, questionLines(questions)].filter(Boolean).join("\n"), introduction: intro, questions, card: randomUUID() };
 }
-const openCard = (messages) => messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).sort((a, b) => a.at - b.at).at(-1);
-const cardNotice = (messages, issue) => {
-  const card = openCard(messages);
-  return card ? `\n\nYour card is still open. If this answers it: ${SELF} withdraw${issue ? ` ${issue}` : ""}${card.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}` : "";
+const openCards = (messages) => [...new Map(messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).map((m) => [m.card, m])).values()];
+const cardNotice = (messages) => {
+  const cards = openCards(messages).filter((m) => m.with !== "jiyu");
+  return cards.length ? `\n\n${cards.map((m) => `Your card is still open. If this answers it: ${SELF} withdraw ${m.card}${m.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}`).join("\n")}` : "";
 };
+function cardForWithdrawal(messages, prefix) {
+  const matches = openCards(messages).filter((m) => m.card.startsWith(prefix));
+  if (matches.length !== 1) refuse(matches.length ? "Several of your open cards match. Pass a longer card id." : "No matching open card of yours.");
+  return matches[0];
+}
 const closeCards = (messages) => { for (const m of messages) if (m?.card && !m.closedAt && !m.answeredAt) m.closedAt = Date.now(); };
 const projectMessages = (s, id) => [...(s.chat ?? []).filter((m) => m.manager === id), (id === LEAD ? s : managerRef(s, id)).question].filter(Boolean);
 function answerSet(message, file) {
@@ -1835,7 +1840,7 @@ const HOME = {
     write(issue, "person", words, values);
     if (name !== undefined) issue.title = name;
     if (issue.status === "review") issue.status = "jiyu";
-    if (!openCard(issue.thread)) issue.needs = false;
+    if (!openCards(issue.thread).length) issue.needs = false;
     issue.ready = false;
     return { ring: true, now: issue.urgent };
   },
@@ -1865,7 +1870,7 @@ const HOME = {
       : ["jiyu", "review"].includes(issue.status) ? `Look into it, then: ${SELF} home propose ${id} "<your thoughts, concerns and plan>" [--project p]. Hand nothing over before they accept.`
         : issue.status === "handed" ? `${holders.map((h) => `${h.name} has it. Pass on what it needs: ${h.tell}.`).join("\n")} Answer: ${SELF} home reply ${id} "..."`
           : `Accepted. Hand it over: ${SELF} home hand ${id} --project ${issue.project ?? "<p>"} "<goal, reasons, limits>". Or do it yourself and: ${SELF} home complete ${id} "<what happened>". Answer: ${SELF} home reply ${id} "..."`;
-    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread, id)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
+    return { say: `Issue ${id}${issue.urgent ? ", urgent" : ""}: ${nameOf(issue)}\n${said.length ? `New from the person:\n${said.join("\n\n")}${cardNotice(issue.thread)}` : "Nothing new from the person."}\n\n${next}`, ring: true };
   },
   // The person wants this one before the others.
   urgent: (home, [id]) => {
@@ -2932,22 +2937,23 @@ commands.ask = ({ values, positionals: words }) => {
 
 commands.withdraw = ({ values, positionals: words }) => {
   const found = processCaller();
+  if (!isJiyu() && found.role !== "manager") refuseCaller("Only the card's owner may withdraw it.");
+  if (words.length !== 1 || words[0].length < 8) refuse("Use: factory withdraw <card> (at least 8 characters of its id).");
+  const [prefix] = words;
   if (isJiyu()) {
-    if (words.length > 1 || values.project || values.manager) refuse("Use: factory withdraw [issue].");
+    if (values.project || values.manager) refuse("Use: factory withdraw <card>.");
     changeHome((home) => {
-      const issue = words.length ? issueOf(home, words[0], ...OPEN, "complete") : null;
-      const card = openCard(issue ? issue.thread : home.chat) ?? refuse("No open card.");
+      const messages = [...home.chat, ...home.issues.flatMap((i) => i.thread)].filter((m) => m.by === "jiyu");
+      const card = cardForWithdrawal(messages, prefix), issue = home.issues.find((i) => i.thread.includes(card));
       closeCards([card]);
-      if (issue) Object.assign(issue, { needs: false, ready: false });
+      if (issue?.thread.findLast((m) => m.by === "jiyu" && !m.event) === card) issue.needs = false;
     });
   } else {
-    if (found.role !== "manager") refuseCaller("Only the card's owner may withdraw it.");
-    if (words.length) refuse("Use: factory withdraw.");
     const project = currentProject(values.project);
     mutate(project, (s) => {
       const id = caller(s);
       if (!id || (values.manager && values.manager !== id)) refuseCaller("Only the card's owner may withdraw it.");
-      const messages = projectMessages(s, id), card = openCard(messages) ?? refuse("No open card.");
+      const messages = projectMessages(s, id), card = cardForWithdrawal(messages, prefix);
       closeCards(messages.filter((m) => m.card === card.card));
       const holder = id === LEAD ? s : managerRef(s, id);
       if (holder.question?.card === card.card) holder.question = null;
@@ -3132,7 +3138,7 @@ Used by the manager
   check ["command"] [--repo id]   what must pass before a merge
   merge <task>                    merge an approved task
   chat <text>                     write to the person, on Home: an answer to what they wrote, not a report
-  withdraw [issue]                withdraw your latest open card; Jiyu may name an issue
+  withdraw <card>                 withdraw your card by id or a unique prefix of at least 8 characters
   ask <question> [--issue n | --task id]      ask Jiyu, or the person when Jiyu isn't running
   finish <summary>                the project is complete
   report win|setback|blocker <text> [--next <text>] [--issue n | --task id]
