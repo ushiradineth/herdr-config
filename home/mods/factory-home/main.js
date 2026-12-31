@@ -294,6 +294,13 @@ export default class FactoryHome extends View {
       this.life.active = true;
       cx.spawn(async () => { await exec("/bin/sh", ["-c", PREPARE, "sh", `${home()}/.local/state/life/outbox`]).catch(() => {}); });
     }
+    if (this.life.today.tick()) cx.notify();
+    const session = this.life.today.session;
+    if (this.life.today.due) cx.spawn(async (cx) => {
+      if (!this.life.active || this.life.today.session !== session) return;
+      await this.life.today.read();
+      if (this.life.active) cx.notify();
+    });
     if (Date.now() - (this.life.polled ?? 0) < 750) return;
     this.life.polled = Date.now();
     const first = !this.life.stamp;
@@ -1180,15 +1187,38 @@ export default class FactoryHome extends View {
       .child(this.mark(t, p)).child(div().min_w(0).truncate().child(p.project)));
   }
 
+  today(t) {
+    const { state, items } = this.life.today;
+    if (state === "off") return null;
+    const message = state === "login" ? "Sign in to Google again" : items ? null
+      : state === "offline" ? "Offline" : state === "failed" ? "Couldn't load" : null;
+    const rows = !message && items !== null ? items.map((item) => h_flex().w_full().gap(10).items_start().text_size(12.8)
+      .child(div().w(48).flex_none().text_color(t.muted).child(item.allDay ? "All day" : clock(new Date(item.when))))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().w_full().truncate().child(item.title))
+        .when(Boolean(item.detail), (el) => el.child(div().w_full().truncate().text_size(11.5).text_color(t.dim).child(item.detail))))) : [];
+    return v_flex().w_full().flex_none().gap(8)
+      .child(div().h(18).text_size(11.5).font_medium().text_color(t.dim).child("Today"))
+      .when(Boolean(message), (el) => el.child(div().text_size(12.8).text_color(t.muted).child(message)))
+      .when(!message && items !== null, (el) => el.child(v_flex().w_full().gap(10)
+        .when(!items.length, (el) => el.child(div().text_size(12.8).text_color(t.muted).child("Nothing left today")))
+        .children(rows)));
+  }
+
   render(cx) {
     const t = theme();
     const open = this.page && this.projects && this.hasCenter() ? this.shown() : null;
     const root = v_flex().id("factory-home").h_full().min_h(0).bg(t.background).text_color(t.foreground);
     const error = this.draftError || this.error || this.loadError;
     const body = v_flex().w_full().px(18).pt(32).pb(16).gap(22) /* the pane's title shows over the top on hover */;
+    const life = open?.id === "life";
     let issues = null; // keeps to the bottom, whatever its place in the order
-    if (error) body.child(div().w_full().whitespace_normal().text_size(12).text_color(t.blocked).child(error));
-    if (this.page && this.projects) {
+    if (life) {
+      const today = this.today(t);
+      if (today) body.child(today);
+    }
+    if (!life && error) body.child(div().w_full().whitespace_normal().text_size(12).text_color(t.blocked).child(error));
+    if (!life && this.page && this.projects) {
       const live = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));
       for (const { id, title } of this.page.sections) {
         if (id === "issues") {

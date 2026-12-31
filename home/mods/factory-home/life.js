@@ -4,6 +4,81 @@ import { exec, home, panes, terminals, writeTextFile } from "herdr";
 
 const outbox = () => `${home()}/.local/state/life/outbox`;
 const lifeCommand = () => `/etc/profiles/per-user/${home().split("/").pop()}/bin/life`;
+const dayOf = (at) => new Date(at).toDateString();
+const oneLine = (text) => text.split(/[\r\n\u0085\u2028\u2029]/, 1)[0];
+
+export class LifeToday {
+  constructor() { this.leave(); }
+
+  leave() {
+    this.session = {};
+    this.day = "";
+    this.items = null;
+    this.state = "loading";
+    this.next = 0;
+  }
+
+  tick(now = Date.now()) {
+    let changed = false;
+    if (this.day !== dayOf(now)) {
+      this.leave();
+      this.day = dayOf(now);
+      changed = true;
+    }
+    if (this.items) {
+      const left = this.items.filter((item) => item.end > now);
+      if (left.length !== this.items.length) { this.items = left; changed = true; }
+    }
+    if (this.running?.session === this.session && !this.running.expired && now - this.running.at >= 15000) {
+      this.running.expired = true;
+      this.state = "failed";
+      changed = true;
+    }
+    return changed;
+  }
+
+  get due() { return !this.running && Date.now() >= this.next; }
+
+  async read() {
+    if (!this.due) return;
+    const ticket = this.running = { session: this.session, at: Date.now(), expired: false };
+    this.next = ticket.at + 300000;
+    try {
+      const r = await exec(lifeCommand(), ["widget", "today"], { timeout: 15000 }).catch(() => null);
+      if (ticket.session !== this.session || ticket.expired || this.day !== dayOf(Date.now())) return;
+      if (Date.now() - ticket.at >= 15000) { this.state = "failed"; return; }
+      if (!r || r.code !== 0 && !r.stdout.trim()) {
+        this.items = null; this.state = "off"; return;
+      }
+      if (r.code !== 0 && r.code !== 1) throw new Error();
+      const data = JSON.parse(r.stdout);
+      if (!data || !Number.isFinite(data.at)) throw new Error();
+      if (data.error !== undefined) {
+        if (r.code !== 1 || !["login", "offline", "off", "failed"].includes(data.error)) throw new Error();
+        this.state = data.error;
+        if (data.error === "off") this.items = null;
+        return;
+      }
+      const dataAt = data.dataAt ?? data.at;
+      if (r.code !== 0 || !Number.isFinite(dataAt) || !Array.isArray(data.items)) throw new Error();
+      if (dayOf(dataAt) !== this.day) { this.items = null; this.state = "failed"; return; }
+      const items = [];
+      for (const item of data.items) {
+        if (!item || typeof item.title !== "string" || typeof item.detail !== "string" || typeof item.allDay !== "boolean"
+          || !Number.isFinite(item.when) || item.end !== null && !Number.isFinite(item.end)) continue;
+        const when = new Date(item.when);
+        const end = item.end ?? (item.allDay
+          ? new Date(when.getFullYear(), when.getMonth(), when.getDate() + 1).getTime() : item.when + 3600000);
+        if (end <= Date.now() || !Number.isFinite(end)) continue;
+        items.push({ title: oneLine(item.title), detail: oneLine(item.detail), when: item.when, end, allDay: item.allDay });
+        if (items.length === 5) break;
+      }
+      this.items = items;
+      this.state = "items";
+    } catch { if (ticket.session === this.session && !ticket.expired) this.state = "failed"; }
+    finally { if (this.running === ticket) this.running = null; }
+  }
+}
 export const PREPARE = 'umask 077; [ ! -L "$1" ] || exit 1; mkdir -p "$1" && chmod 700 "$1" && find "$1" -type f -mmin +1 -delete';
 export const DELIVER = 'trap \'rm -f "$1"\' EXIT; trap \'exit 1\' HUP INT TERM; unset HC_TERMINAL_ID; chmod 600 "$1" && hc connect < "$1"';
 
@@ -101,6 +176,7 @@ export function messages(raw) {
 export class LifeChat {
   constructor() {
     this.active = false;
+    this.today = new LifeToday();
     this.thread = [];
     this.pending = [];
     this.stamp = "";
@@ -122,6 +198,7 @@ export class LifeChat {
 
   leave() {
     this.active = false;
+    this.today.leave();
     this.thread = [];
     this.pending = [];
     this.stamp = "";
