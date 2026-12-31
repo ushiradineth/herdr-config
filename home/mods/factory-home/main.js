@@ -151,7 +151,8 @@ export default class FactoryHome extends View {
     this.beginThread(cx);
     this.takeRequest(cx);
     cx.timer.every(100, (cx) => {
-      setShared("factory.home.running", { session: shared("factory.home.session"), pane: this.pane()?.pane ?? null, at: Date.now() });
+      const running = { session: shared("factory.home.session"), pane: this.pane()?.pane ?? null };
+      if (JSON.stringify(running) !== JSON.stringify(shared("factory.home.running"))) setShared("factory.home.running", running);
       this.takeRequest(cx);
       this.syncLife(cx);
       this.syncThread(cx);

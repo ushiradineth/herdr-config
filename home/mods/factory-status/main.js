@@ -44,10 +44,7 @@ function find(node, id) {
 export default class FactoryStatus extends View {
   init(_props, cx) {
     if (checking()) return;
-    if (props()?.part === "header") {
-      cx.timer.every(100, (cx) => cx.notify());
-      return;
-    }
+    if (props()?.part === "header") return;
     this.history = [];
     this.homeSession = `${Date.now()}/${Math.random()}`;
     setShared("factory.home.session", this.homeSession);
@@ -136,7 +133,7 @@ export default class FactoryStatus extends View {
     if (!pane || !terminals().some((x) => x.address === jiyu && x.state === "live")) return false;
     const dashboard = panes().find((p) => p.tab === pane.tab && p.mod === "factory-home");
     const running = shared("factory.home.running");
-    if (dashboard && id !== null && running?.session === this.homeSession && running.pane === dashboard.pane && Date.now() - running.at < 500) {
+    if (dashboard && id !== null && running?.session === this.homeSession && running.pane === dashboard.pane) {
       setShared("factory.home.chat", { tab: pane.tab, id });
       return true;
     }
