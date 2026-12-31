@@ -2807,7 +2807,9 @@ commands.verdict = ({ values, positionals: [id, verdict] }) => {
 commands.rework = ({ values, positionals: [id, ...words] }) => {
   const project = currentProject(values.project), state = load(project), task = taskOf(state, id);
   expectStatus(task, "changes", "approved");
-  const message = words.join(" ") || task.notes;
+  const ownWords = words.join(" ");
+  const message = ownWords && task.status === "changes" && task.notes
+    ? `${ownWords}\n\nThe review:\n${task.notes}` : ownWords || task.notes;
   if (!message) refuse("Say what to change.");
   const staying = liveTerminals().has(task.terminal);
   roomToRework(project, task, staying, values, ["rework", id, ...(words.length ? [words.join(" ")] : [])]);
@@ -3249,7 +3251,7 @@ Used by the manager
   wait [--reset]                  until an agent has news; --reset: until the next limit reset that holds work back
   submit <task>                   commit its work and start a review
   review <task>                   start the review again
-  rework <task> [text]            send it back (default: the reviewer's notes)
+  rework <task> [text]            send it back with the reviewer's notes, and your own words
   uploads [--base b --pattern regex --message regex | --none]
                                   show, set or disable upload settings (person and Jiyu only)
   uploads --from folder [--repo id] --project p
