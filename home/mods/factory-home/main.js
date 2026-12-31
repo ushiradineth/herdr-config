@@ -10,6 +10,7 @@ import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js
 
 // What Home shows again: the last chat or issue opened, null once it is closed or gone. Never Life.
 const LAST = "factory.home.last";
+const FOLDED = "factory.home.folded";
 const DAY = 86400000;
 const HOUR = 3600000;
 const LEAD = "manager";
@@ -926,12 +927,40 @@ export default class FactoryHome extends View {
     return this.page.issues.filter((x) => x.status !== "archived");
   }
 
+  issueRows(t) {
+    return this.list().map((x) => [x, this.standing(t, x)])
+      .sort(([a, [, , i]], [b, [, , j]]) => i - j || (a.due ?? Infinity) - (b.due ?? Infinity) || a.id - b.id);
+  }
+
+  issueNeeds(t) {
+    return this.issueRows(t).find(([, [, , rank]]) => rank <= 1)?.[1][1] ?? null;
+  }
+
+  folded(id) {
+    return shared(FOLDED)?.[id] === true;
+  }
+
+  fold(id) {
+    setShared(FOLDED, { ...(shared(FOLDED) ?? {}), [id]: !this.folded(id) });
+  }
+
+  sectionHeading(t, title, id, needs) {
+    const folded = this.folded(id);
+    return h_flex().id(`home-section-${id}`).w_full().h(18).flex_none().gap(4).items_center()
+      .text_size(11.5).font_medium().text_color(t.dim).cursor_pointer()
+      .hover((s) => s.text_color(t.foreground)).tooltip(folded ? "Unfold" : "Fold")
+      .on_click((_e, cx) => { this.fold(id); cx.notify(); })
+      .child(div().flex_none().child(title))
+      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(10).flex_none())
+      .child(div().flex_1())
+      .when(Boolean(folded && needs), (el) => el.child(h_flex().w(18).h(18).flex_none().items_center().justify_center().child(this.dot(t, needs))));
+  }
+
   // The list keeps to the bottom of the page and inside it.
   issues(t) {
-    const list = this.list().map((x) => [x, this.standing(t, x)])
-      .sort(([a, [, , i]], [b, [, , j]]) => i - j || (a.due ?? Infinity) - (b.due ?? Infinity) || a.id - b.id);
+    const list = this.issueRows(t);
     return v_flex().w_full().min_h(0).gap(10)
-      .child(v_flex().id("home-issues").mx(-8).min_h(0).overflow_y_scroll().gap(4).children(list.map(([x, standing]) => this.head(t, x, standing))))
+      .when(!this.folded("issues"), (el) => el.child(v_flex().id("home-issues").mx(-8).min_h(0).overflow_y_scroll().gap(4).children(list.map(([x, standing]) => this.head(t, x, standing)))))
       .child(this.writing(t, this.newIssue, "new"));
   }
 
@@ -1233,7 +1262,9 @@ export default class FactoryHome extends View {
   // Who to chat with: Jiyu, then every manager that is running.
   contacts(t, live) {
     const managers = this.projects.flatMap((p) => managersOf(p).filter((m) => live.has(m.terminal)).map((m) => this.chatWith(`${p.project}/${m.id}`)));
-    const rows = [this.chatWith("jiyu"), ...managers].map((x) => {
+    const contacts = [this.chatWith("jiyu"), ...managers];
+    const needs = contacts.some((x) => x.fresh || x.asks) ? t.accent : null;
+    const rows = contacts.map((x) => {
       const open = x.id === this.open && this.hasCenter();
       return h_flex().id(`home-contact-${x.id}`).w_full().flex_none().min_h(28).px(8).py(5).gap(9).items_center().rounded(7).text_size(12.8).cursor_pointer()
         .when(open, (el) => el.bg(t.selected)).hover((s) => s.bg(open ? t.selected : t.hover))
@@ -1245,8 +1276,8 @@ export default class FactoryHome extends View {
     });
     // Many managers scroll here rather than push the issues off the page.
     return v_flex().w_full().flex_none().px(18).pt(6).pb(8).gap(8)
-      .child(div().h(18).flex_none().text_size(11.5).font_medium().text_color(t.dim).child("Contacts"))
-      .child(v_flex().id("home-contacts").mx(-8).max_h(280).overflow_y_scroll().gap(4).children(rows));
+      .child(this.sectionHeading(t, "Contacts", "contacts", needs))
+      .when(!this.folded("contacts"), (el) => el.child(v_flex().id("home-contacts").mx(-8).max_h(280).overflow_y_scroll().gap(4).children(rows)));
   }
 
   // The center while nothing is open.
@@ -1341,7 +1372,7 @@ export default class FactoryHome extends View {
       for (const { id, title } of this.page.sections) {
         if (id === "issues") {
           issues = v_flex().w_full().min_h(0).px(18).pt(6).pb(16).gap(8)
-            .child(div().h(18).flex_none().text_size(11.5).font_medium().text_color(t.dim).child(title)).child(this.issues(t));
+            .child(this.sectionHeading(t, title, "issues", this.issueNeeds(t))).child(this.issues(t));
           continue;
         }
         const section = this[id](t, live);
