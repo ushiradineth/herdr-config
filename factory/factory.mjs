@@ -1670,11 +1670,17 @@ function issueOf(home, id, ...allowed) {
   return issue;
 }
 const write = (issue, by, words, values = {}) => {
-  const message = questionMessage(words, values, by === "person" ? 5000 : 1000);
+  const message = { by, ...questionMessage(words, values, by === "person" ? 5000 : 1000), ...replyTo([issue, ...issue.thread], values.to), at: Date.now() };
   if (message.card) closeCards(issue.thread);
-  issue.thread.push({ by, ...message, ...replyTo([issue, ...issue.thread], values.to), at: Date.now() });
-  return message.text;
+  issue.thread.push(message);
+  return message;
 };
+function needsSource(issue) {
+  if (Object.hasOwn(issue, "needsFrom")) return issue.needsFrom;
+  const sincePerson = issue.thread.slice(issue.thread.findLastIndex((m) => m.by === "person" && !m.event) + 1);
+  const questions = sincePerson.filter((m) => m.questions);
+  return questions.length === 1 ? questions[0].card : null;
+}
 // Pictures the person pasted on Home. They go when their issue is put away.
 const IMAGES = path.join(STATE, "images");
 // So do those no issue shows that never got sent, after a day.
@@ -1830,9 +1836,9 @@ const HOME = {
       expectRead(issue);
       if (needs && ready) refuse("Pass --needs for a question or --ready for something to try, not both.");
       if ((needs || ready) && !["waiting", "handed", ...(needs ? ["complete"] : [])].includes(issue.status)) refuse("--needs and --ready are for an accepted issue. Before that: home propose.");
-      const text = write(issue, "jiyu", words, values);
+      const message = write(issue, "jiyu", words, values);
       if (name !== undefined) issue.title = name;
-      if (needs || ready) Object.assign(issue, { needs: true, ready: ready ? text : false });
+      if (needs || ready) Object.assign(issue, { needs: true, ready: ready ? message.text : false, needsFrom: message.card ?? message.at });
       leave(home, issue);
       return;
     }
@@ -2946,7 +2952,7 @@ commands.withdraw = ({ values, positionals: words }) => {
       const messages = [...home.chat, ...home.issues.flatMap((i) => i.thread)].filter((m) => m.by === "jiyu");
       const card = cardForWithdrawal(messages, prefix), issue = home.issues.find((i) => i.thread.includes(card));
       closeCards([card]);
-      if (issue?.thread.findLast((m) => m.by === "jiyu" && !m.event) === card) issue.needs = false;
+      if (issue && needsSource(issue) === card.card) issue.needs = false;
     });
   } else {
     const project = currentProject(values.project);
