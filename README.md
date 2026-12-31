@@ -182,12 +182,12 @@ allowed.
 
 `ask` gives Jiyu the ids and options in its terminal, keeping the set out of the person's chat until
 raised or delivery fails. After 30 minutes unanswered with Jiyu, it passes to the person unchanged;
-time while its issue is on hold, Jiyu is held by a usage limit or the Mac is asleep does not count.
-The clock lives only in the delivery process and starts again from zero if that process restarts. It
-refuses another question while one is open. `factory answer` still settles it with text. `raise`
-passes the set to the person unchanged, or replaces it with its own `--questions` file. The message
-keeps a unique `card` id and `questions`, plus readable text for terminals and the board.
-`factory status --all` and `factory home` include the full records as JSON for the screen card.
+time while its issue is on hold or the Mac is asleep does not count. The clock lives only in the
+delivery process and starts again from zero if that process restarts. It refuses another question
+while one is open. `factory answer` still settles it with text. `raise` passes the set to the person
+unchanged, or replaces it with its own `--questions` file. The message keeps a unique `card` id and
+`questions`, plus readable text for terminals and the board. `factory status --all` and
+`factory home` include the full records as JSON for the screen card.
 
 Only the person can run `factory home answer <card> --answers <file|->`, supplying the whole set. An
 unknown caller or failed caller lookup is refused:

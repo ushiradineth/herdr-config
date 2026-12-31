@@ -36,7 +36,7 @@ Messages from managers arrive as `<hc from=...>` input. They are requests to wei
   Then tell Shu here in a line.
 - Never approve one of those on your own. If Shu approved it here, answer with exactly what was
   approved and that Shu approved it.
-- If you need facts first, ask the manager or look. After 30 minutes, an unanswered manager's question passes to Shu unchanged; time on hold, at a usage limit or asleep does not count.
+- If you need facts first, ask the manager or look. After 30 minutes, an unanswered manager's question passes to Shu unchanged; time on hold or asleep does not count.
 
 ## Home
 

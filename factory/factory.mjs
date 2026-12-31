@@ -807,11 +807,11 @@ function codexLog(dir, since) {
 }
 // The cut-off that stopped the agent in this slot, or null. Nothing is one without its record and a clear
 // log, or while hc says it works.
-function cutOff(project, task, slot, live = liveTerminals(), directory) {
+function cutOff(project, task, slot, live = liveTerminals()) {
   const on = task.sessions?.[slot];
   if (!on || on.cli === "opencode" || (task[slot] && task[slot] !== on.terminal) || wordOf(live.get(task[slot])) === "working") return null;
   try {
-    const dir = fs.realpathSync(directory ?? worktree(project, task.id));
+    const dir = fs.realpathSync(worktree(project, task.id));
     const file = on.cli === "claude" ? path.join(sessionDir(dir), `${on.id}.jsonl`) : codexLog(dir, on.at);
     const cut = file && (on.cli === "claude" ? claudeCut : codexCut)(linesFromEnd(file));
     if (!cut || cut.at <= on.told) return null; // told to continue since
@@ -1700,18 +1700,13 @@ const jiyuQuestions = () => projects().flatMap((project) => {
 // Only this delivery process owns these clocks. Sleeping gaps and restarts never bring a raise nearer.
 export function passQuestions(clocks, now = Date.now()) {
   const questions = jiyuQuestions(), present = new Set(), home = loadHome();
-  const jiyu = questions.length && loadJiyu();
-  const held = jiyu && cutOff(null, {
-    terminal: jiyu.terminal,
-    sessions: { terminal: { cli: "claude", id: jiyu.session, terminal: jiyu.terminal } },
-  }, "terminal", liveTerminals(), JIYU_DIR);
   for (const { project, id, question } of questions) {
     const key = JSON.stringify([project, id, question.at]);
     present.add(key);
     const clock = clocks.get(key) ?? { elapsed: 0, last: now };
     const gap = now - clock.last;
     clock.last = now;
-    const paused = held || home.issues.some((issue) => issue.id === question.issue && issue.hold);
+    const paused = home.issues.some((issue) => issue.id === question.issue && issue.hold);
     if (!paused && gap > 0 && gap <= MINUTE) clock.elapsed += gap;
     clocks.set(key, clock);
     if (paused || clock.elapsed < QUESTION_WAIT) continue;
