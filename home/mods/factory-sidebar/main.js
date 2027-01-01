@@ -11,7 +11,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, terminals, setAgentOrder, panes, machines, run, openOverlay, theme, layout, window, home, props, shared, setShared, nextCommand, updates, settings, exec, checking } from "herdr";
-import { here, showAgent } from "./where.js";
+import { here, showAgent, managerOf, chatInFront } from "./where.js";
 import { confirmed, lifeCommand, lifeTerminals, openLife } from "./life.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -330,13 +330,32 @@ export default class FactorySidebar extends View {
   boardless(space) {
     if (space.machine) return null;
     const all = panes(), tabs = new Set((space.tabs ?? []).map((x) => x.id));
-    for (const { address, state, argv = [] } of terminals()) {
-      const [program, command, project] = argv.slice(-3);
-      if (state !== "live" || command !== "manager" || !program.endsWith("/.local/bin/factory")) continue;
+    for (const { address } of terminals()) {
+      const manager = managerOf(address);
+      if (manager?.id !== "manager") continue;
       const pane = all.find((p) => p.terminal === address && tabs.has(p.tab));
-      if (pane) return all.some((p) => p.tab === pane.tab && p.mod === "factory-board") ? null : { pane, project };
+      if (pane) return all.some((p) => p.tab === pane.tab && p.mod === "factory-board") ? null : { pane, project: manager.project };
     }
     return null;
+  }
+
+  lead(space) {
+    if (space.machine) return null;
+    const tabs = new Set((space.tabs ?? []).map((t) => t.id));
+    return terminals().find((t) => managerOf(t.address)?.id === "manager" && panes().some((p) => p.terminal === t.address && tabs.has(p.tab)));
+  }
+
+  openProject(space) {
+    const lead = this.lead(space);
+    if (lead) return showAgent(lead.address);
+    run("space.select", { id: space.id });
+    showWork();
+  }
+
+  chatting(space) {
+    const chat = chatInFront();
+    return Boolean(chat && !space.machine && (Object.values(shared("factory.status")?.managers ?? {}).some((m) => m.chat === chat && m.space === space.id)
+      || terminals().some((t) => managerOf(t.address)?.chat === chat && panes().some((p) => p.terminal === t.address && space.tabs?.some((tab) => tab.id === p.tab)))));
   }
 
   openBoard(space, { pane, project }) {
@@ -366,11 +385,11 @@ export default class FactorySidebar extends View {
           .rounded(7)
           .text_size(11.5)
           .font_semibold()
-          .text_color(s.active ? t.foreground : t.muted)
+          .text_color(s.active || this.chatting(s) ? t.foreground : t.muted)
           .when(s.active, (el) => el.bg(t.selected))
           .hover((s2) => s2.bg(t.hover))
           .tooltip(s.name)
-          .on_click(() => { run("space.select", { id: s.id }); showWork(); })
+          .on_click(() => this.openProject(s))
           .child(this.logo(s) ? image(this.logo(s)).size(18).rounded(4) : [...s.name][0]?.toUpperCase() ?? "?")
           .when(Boolean(s.status), (s2) => s2.child(div().absolute().right(4).bottom(4).size(5).rounded_full().bg(t[s.status] ?? t.dim)))));
     }
@@ -396,7 +415,7 @@ export default class FactorySidebar extends View {
         .rounded(6)
         .items_center()
         .text_size(13)
-        .text_color(space.active ? t.foreground : t.muted)
+        .text_color(space.active || this.chatting(space) ? t.foreground : t.muted)
         .when(space.active && (folded || !rows.length), (el) => el.bg(t.selected))
         .when(!space.active || !folded, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .cursor_pointer()
@@ -426,8 +445,7 @@ export default class FactorySidebar extends View {
           if (from && to === space.id && from !== to && list.find((item) => item.id === from)?.machine === space.machine) {
             run("space.move", { id: from, index: spaces().findIndex((s) => s.id === space.id) + 1 });
           } else if (from === space.id) {
-            run("space.select", { id: space.id });
-            showWork();
+            this.openProject(space);
           }
           cx.notify();
         })
@@ -500,12 +518,12 @@ export default class FactorySidebar extends View {
   }
 
   // One thing running in a project: an agent, a sub-agent or a plain terminal. `tab` gives it the tab's actions, `stop` a button that ends it.
-  row(t, { id, name, model, program, status, depth = 1, on, quiet, tab, space, onClick, stop }) {
+  row(t, { id, name, model, program, status, depth = 1, on, chatting, quiet, tab, space, onClick, stop }) {
     // The dot says working or finished; only what needs the person gets a word, in place of the model.
     const word = WORDS[status], hovered = this.hovered === id, acts = Boolean(tab || stop) && hovered;
     const note = (text) => div().flex_none().font_family("Geist Mono").text_size(10.5).text_color(t.dim).child(text);
     return h_flex().id(id).h(28).flex_none().pl(4 + depth * 16).pr(8).gap(8).rounded(7).items_center().text_size(depth > 1 ? 12.5 : 13).cursor_pointer()
-      .text_color(on ? t.foreground : quiet ? t.dim : t.muted).when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .text_color(on || chatting ? t.foreground : quiet ? t.dim : t.muted).when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_hover((over, cx) => {
         const next = over ? id : null;
         if (this.hovered !== next) { this.hovered = next; cx.notify(); }
@@ -547,12 +565,12 @@ export default class FactorySidebar extends View {
       const children = (address) => under(all.find((x) => x.address === address) ?? { address }, 2);
       // A tab with one agent is that agent; its other panes don't need a row.
       if (mine.length < 2) {
-        const agent = mine[0];
+        const agent = mine[0] ?? all.find((a) => managerOf(a.address) && inTab.some((p) => p.terminal === a.address));
         return [this.row(t, { id: `tab-${tab.id}`, name: sessionName(tab, inTab.find((p) => p.terminal === agent?.address) ?? inTab[0]), model: models[agent?.address], program: agent?.program ?? inTab[0]?.program, status: tab.status, tab, space, quiet,
-          on: shown && (inTab.some((p) => p.terminal === current) || !current), onClick: () => (agent ? showAgent(agent.address) : show(tab)) }), ...inTab.flatMap((p) => children(p.terminal))];
+          chatting: Boolean(chatInFront()) && managerOf(agent?.address)?.chat === chatInFront(), on: shown && (inTab.some((p) => p.terminal === current) || !current), onClick: () => (agent ? showAgent(agent.address) : show(tab)) }), ...inTab.flatMap((p) => children(p.terminal))];
       }
       return [...mine.flatMap((a) => [this.row(t, { id: `agent-${a.address}`, name: a.pane_name || strip(a.title) || a.program?.name || a.address, model: models[a.address], program: a.program, status: a.status, quiet, space,
-        on: shown && a.address === current, onClick: () => showAgent(a.address) }), ...children(a.address)]),
+        chatting: Boolean(chatInFront()) && managerOf(a.address)?.chat === chatInFront(), on: shown && a.address === current, onClick: () => showAgent(a.address) }), ...children(a.address)]),
         ...inTab.filter((p) => !mine.some((a) => a.address === p.terminal)).flatMap((p) => children(p.terminal))];
     };
     const away = (tab) => tab.settled && !(tab.active && space.active) && tab.status !== "blocked" && tab.status !== "done";

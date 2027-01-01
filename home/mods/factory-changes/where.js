@@ -8,9 +8,53 @@
 import { checking, focused, layout, panes, run, spaces, terminals, shared, setShared } from 'herdr'
 
 const VIEW = 'factory.view' // { tab, terminal, name, cwd }
+const FRONT = 'factory.view.front'
 const machineOf = (address) => (address?.includes('/') ? address.split('/')[0] : null)
 const nameOf = (t) => t?.name || t?.program?.name || t?.address
 const activeTab = () => focused()?.tab ?? spaces().find((s) => s.active)?.tabs.find((x) => x.active)?.id ?? null
+
+export const managersOf = (project) => [{ id: 'manager', ...project.manager, title: project.manager?.title ?? 'Manager', question: project.question }, ...(project.managers ?? [])]
+
+/** Local managers, including before the factory status has finished loading. */
+export function managerOf(address) {
+  const t = terminals().find((t) => t.address === address && t.state === 'live')
+  if (!t || machineOf(address)) return null
+  const known = shared('factory.status')?.managers?.[address]
+  if (known) return known
+  const argv = t.argv ?? [], at = argv.findIndex((x) => x.endsWith('/.local/bin/factory'))
+  if (at < 0 || argv[at + 1] !== 'manager' || !argv[at + 2]) return null
+  const project = argv[at + 2], id = argv[at + 3] ?? 'manager'
+  return { project, id, chat: `${project}/${id}`, name: `${project[0].toUpperCase()}${project.slice(1)}'s ${id === 'manager' ? 'Manager' : id}` }
+}
+
+export function terminalChat(address) {
+  if (!address || machineOf(address)) return null
+  const argv = terminals().find((t) => t.address === address && t.state === 'live')?.argv ?? []
+  const at = argv.findIndex((x) => x.endsWith('/.local/bin/factory'))
+  if (address === shared('factory.status')?.jiyu?.terminal || (at >= 0 && argv[at + 1] === 'jiyu' && argv[at + 2] === 'run')) return { chat: 'jiyu', name: 'Jiyu' }
+  return managerOf(address)
+}
+
+/** The conversation actually in front, rather than Home's last remembered one. */
+export function chatInFront() {
+  const view = shared('factory.home.view'), pane = panes().find((p) => p.pane === view?.pane)
+  return centerShows() === 'work' && pane?.tab === activeTab() && (pane.zoomed || panes().filter((p) => p.tab === pane.tab).length === 1) ? view.id ?? null : null
+}
+
+/** Only an agent's own terminal in the work area gets the chat switch. */
+export function terminalInFront() {
+  const f = focused()
+  if (centerShows() !== 'work' || !f?.pane || f.shown || chatInFront()) return null
+  const mine = panes().filter((p) => p.tab === activeTab()), zoomed = mine.find((p) => p.zoomed)
+  const kept = shared(VIEW)
+  const visible = mine.filter((p) => (!zoomed || p.zoomed) && !(kept?.tab === p.tab && kept.shown === p.pane))
+  const candidates = [...visible.filter((p) => p.pane === f.pane), ...visible.filter((p) => p.pane !== f.pane)]
+  for (const pane of candidates) {
+    const chat = terminalChat(pane.terminal)
+    if (chat) return { ...chat, terminal: pane.terminal }
+  }
+  return null
+}
 
 export function here() {
   const space = spaces().find((s) => s.active)
@@ -29,34 +73,74 @@ export function here() {
   return { terminal: own?.address ?? null, name: own ? nameOf(own) : null, parent: null, kept: false, tab, on: space?.machine ?? null, cwd: pane?.cwd || f?.cwd || space?.folder || null }
 }
 
-/** Keeps the sub-agent being peeked at. Call it on render from a part that is always on show. */
+/** Keeps panel ownership with the last opened item in this tab. */
+function remember(entry, home = homePane()?.pane) {
+  setShared(VIEW, entry && { ...entry, ...(home ? { home } : {}) })
+}
+
+function homePane() {
+  const mine = panes().filter((p) => p.tab === activeTab()), pane = mine.find((p) => p.mod === 'factory-home')
+  return pane?.zoomed || mine.length === 1 ? pane : null
+}
+
+function frontOf(pane, id = shared('factory.home.view')?.id ?? null) {
+  return pane ? { pane: pane.pane, tab: pane.tab, id, session: shared('factory.home.session') } : null
+}
+
+function noteFront(front) {
+  if (JSON.stringify(front) !== JSON.stringify(shared(FRONT))) setShared(FRONT, front)
+}
+
+/** Opening a chat seeds its folder once; later view/terminal/peek actions can replace it. */
+export function chatFolder(id, tab) {
+  const known = Object.entries(shared('factory.status')?.managers ?? {}).find(([, m]) => m.chat === id)
+  const terminal = terminals().find((t) => t.state === 'live' && managerOf(t.address)?.chat === id)
+  const manager = terminal ? managerOf(terminal.address) : known?.[1]
+  const pane = panes().find((p) => p.tab === tab && p.mod === 'factory-home')
+  noteFront(frontOf(pane, id))
+  remember(manager ? { tab, terminal: terminal?.address ?? known[0], name: manager.name, cwd: terminal?.cwd ?? manager.cwd } : null, pane?.pane)
+}
+
+/** Keeps the sub-agent being peeked at, as on main. */
 export function track() {
   const f = focused()
   if (!f || checking()) return
-  const kept = shared(VIEW)
+  let kept = shared(VIEW)
+  if ((kept?.home && kept.home !== homePane()?.pane) || (kept?.shown === f.pane && !f.shown)) {
+    remember(null)
+    kept = null
+  }
+  const front = frontOf(homePane())
+  if (JSON.stringify(front) !== JSON.stringify(shared(FRONT))) {
+    if (front) chatFolder(front.id, front.tab)
+    else noteFront(null)
+    kept = shared(VIEW)
+  }
   const sub = f.pane === null && terminals().find((x) => x.address === f.terminal && x.parent)
   if (sub) {
-    if (kept?.terminal !== sub.address || kept.tab !== f.tab) setShared(VIEW, { tab: f.tab, terminal: sub.address, name: nameOf(sub), parent: sub.parent, cwd: sub.cwd })
-  } else if (kept && f.tab && kept.tab !== f.tab) setShared(VIEW, null)
+    if (kept?.terminal !== sub.address || kept.tab !== f.tab) remember({ tab: f.tab, terminal: sub.address, name: nameOf(sub), parent: sub.parent, cwd: sub.cwd })
+  } else if (kept && f.tab && kept.tab !== f.tab) remember(null)
 }
 
 /** Shows a workspace in the Files or Changes panel. */
 export function view({ terminal = null, parent = null, name, cwd }, child = 'changes') {
-  setShared(VIEW, { tab: activeTab(), terminal, parent, name, cwd })
+  track()
+  remember({ tab: activeTab(), terminal, parent, name, cwd })
   run('layout.select', { stack: 'panel-body', child })
   run('layout.show', { id: 'panel' })
 }
 
 /** Back to the focused terminal, and to the pane's own one when a sub-agent took its place. */
 export function leave() {
-  setShared(VIEW, null)
+  remember(null)
   const f = focused()
   if (f?.shown && f.pane) run('terminal.show', { pane: f.pane })
 }
 
 /** Shows an agent in the center: a sub-agent takes the place of the agent that started it. */
 export function showAgent(address, { terminal = false } = {}) {
-  if (!terminal && address && address === shared('factory.status')?.jiyu?.terminal) return run('factory-status.home')
+  const chat = terminalChat(address)
+  if (!terminal && chat) return run(`factory-status.home/chat/${chat.chat}`)
   const all = terminals()
   let top = address
   const seen = new Set()
@@ -66,11 +150,17 @@ export function showAgent(address, { terminal = false } = {}) {
   }
   const pane = panes().find((p) => p.terminal === top)
   if (!pane) return run('terminal.peek', { terminal: address })
+  const topStrip = find(layout(), 'work-top'), height = chat && top === address ? 68 : 10
+  if (topStrip && topStrip.size?.px !== height) run('layout.resize', { id: 'work-top', px: height })
+  // Unzoom before focus can carry the zoom to the terminal and put it on show.
+  const zoomed = chat && top === address && panes().find((p) => p.tab === pane.tab && p.zoomed)
+  if (zoomed) run('pane.zoom', { pane: zoomed.pane })
   const space = spaces().find((s) => s.tabs.some((x) => x.id === pane.tab))
   if (space && !space.active) run('space.select', { id: space.id })
   run('tab.select', { id: pane.tab })
   run('pane.focus', { pane: pane.pane })
-  setShared(VIEW, null)
+  const sub = all.find((t) => t.address === address)
+  remember(top === address ? null : { tab: pane.tab, terminal: address, name: nameOf(sub), parent: sub?.parent ?? top, cwd: sub?.cwd, shown: pane.pane }, null)
   run('terminal.show', top === address ? { pane: pane.pane } : { terminal: address, pane: pane.pane })
   if (find(layout(), 'main-stack') && centerShows() !== 'work') showTerminal()
 }
