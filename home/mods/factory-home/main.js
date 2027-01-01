@@ -131,6 +131,7 @@ export default class FactoryHome extends View {
   init(_props, cx) {
     this.projects = null;
     this.page = null; // what `factory home` holds
+    this.workRefreshFor = null;
     this.error = "";
     this.busy = false;
     this.prompts = new Map(); // a stuck agent → what it asks to be allowed
@@ -172,6 +173,12 @@ export default class FactoryHome extends View {
       this.syncThread(cx);
       this.watchArrivals(cx);
       this.settleMotion(cx);
+      const next = this.page?.work?.next;
+      if (next !== this.workRefreshFor) this.workRefreshFor = null;
+      if (next != null && Date.now() >= next && this.workRefreshFor !== next) {
+        this.workRefreshFor = next;
+        this.reload(cx);
+      }
       this.syncView();
     });
     cx.spawn(async (cx) => {
@@ -988,6 +995,13 @@ export default class FactoryHome extends View {
       .on_click((_e, cx) => onClick(cx)).child(label);
   }
 
+  heldLine(t, id) {
+    const until = this.page?.work?.until;
+    return h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted)
+      .child(`Waits until ${clock(new Date(until))}`)
+      .child(this.link(t, `home-send-${id}`, "Send anyway", (cx) => this.act(["home", "send", id], cx)));
+  }
+
   dot(t, color) {
     return div().size(6).flex_none().rounded(3).bg(color);
   }
@@ -1362,7 +1376,7 @@ export default class FactoryHome extends View {
     });
     const face = () => (privateChat ? svg("mods/factory-sidebar/life.svg").size(24).flex_none().text_color(t.muted) : x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
     const middle = () => h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
-    const on = this.isOn(x), rows = [], messageRows = new Map(), arrived = this.arrivals(all, on), dots = this.shownThread?.dots;
+    const on = this.isOn(x) && !all.at(-1)?.held, rows = [], messageRows = new Map(), arrived = this.arrivals(all, on), dots = this.shownThread?.dots;
     const put = (m, row, part = "") => {
       const key = keyOf(m), glide = arrived.get(key);
       if (glide) boxes.add(row = this.arriving(row, `home-arrival-${this.threadGeneration}-${key}${part}`, glide, part, measured));
@@ -1382,7 +1396,8 @@ export default class FactoryHome extends View {
         return;
       }
       const pause = (a, b) => b.at - a.at > 10 * 60000, late = i === 0 || pause(all[i - 1], m);
-      if (late) put(m, middle().text_size(11).text_color(t.dim).child(sentAt(m.at)), "-time");
+      if (m.held) put(m, this.heldLine(t, m.held), "-held");
+      else if (late) put(m, middle().text_size(11).text_color(t.dim).child(sentAt(m.at)), "-time");
       const mine = m.by === "person", first = late || side(timeline[n - 1]?.m) !== m.by, last = side(timeline[n + 1]?.m) !== m.by || pause(m, all[i + 1]);
       messageRows.set(m.at, rows.length);
       const inline = !privateChat && Boolean(m.text.match(PASTED)), said = privateChat ? m.text : m.text.split("\n").filter((line) => !isPicture(line)).join("\n").trim(), pictures = privateChat ? [] : m.text.split("\n").filter(isPicture).map((line) => line.trimStart());
@@ -1480,12 +1495,14 @@ export default class FactoryHome extends View {
       (accepted && !x.hold || x.status === "yours") && ["home-done-" + id, "Done", (cx) => this.act(["home", "done", id, String(x.thread.length)], cx), { icon: "done", primary: Boolean(x.ready), off }],
       done && Boolean(x.summary) && act("archive", "Archive"),
     ].filter(Boolean);
+    const held = (x.held ?? []).filter((item) => item?.id);
     return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(16).pb(16).gap(14)
       .child(h_flex().w_full().flex_none().gap(9).items_center()
         .child(this.status(t, "home-chat-status", label, color))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.title ?? titleOf(x.text)))
         .when(actions.length > 0, (el) => el.child(this.group(t, actions)))
         .child(this.closer(t)))
+      .children(held.map((item) => this.heldLine(t, item.id)))
       .child(this.conversation(t, x).flex_1())
       .when(done && Boolean(x.summary), (el) => el.child(div().w_full().flex_none().p(12).rounded(8).bg(t.surface).text_size(12.8).child(TextView.markdown(`home-summary-${id}`, lines(x.summary ?? "")).raw_html(false).selectable(true))))
       .when(!(done && x.summary) && Boolean(reply), (el) => el.child(this.writing(t, reply, x.id)));
@@ -1645,6 +1662,16 @@ export default class FactoryHome extends View {
     if (!life && error) body.child(div().w_full().whitespace_normal().text_size(12).text_color(t.blocked).child(error));
     const live = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));
     if (!life && this.page && this.projects) {
+      const work = this.page.work;
+      if (work?.on) {
+        const title = work.title ?? "";
+        body.child(h_flex().w_full().min_h(24).gap(6).items_center().text_size(12.8)
+          .child(div().flex_none().text_color(t.muted).child(`Work until ${clock(new Date(work.until))}`))
+          .when(Boolean(title && work.issue != null), (el) => el.child(div().min_w(0).flex_1().truncate().text_color(t.dim).cursor_pointer()
+            .tooltip(title).on_click((_e, cx) => this.show(work.issue, cx)).child(title))));
+        for (const allowed of work.let ?? []) body.child(div().w_full().min_h(20).truncate().text_size(12.8).text_color(t.dim)
+          .tooltip(`${allowed.project} may run: ${allowed.reason}`).child(`${allowed.project} may run: ${allowed.reason}`));
+      }
       for (const { id, title } of this.page.sections) {
         if (id === "issues") {
           issues = v_flex().w_full().min_h(0).px(18).pt(6).pb(16).gap(8)
