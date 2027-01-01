@@ -11,3 +11,379 @@ done < <(find . -type f \( -name '*.mjs' -o -path './home/mods/*/main.js' \) -pr
 while IFS= read -r -d '' file; do
   node -e 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))' "$file"
 done < <(find . -type f -name '*.json' -print0)
+
+node --input-type=module <<'WORKTIME'
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { spawnSync, spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-worktime-'));
+const source = path.resolve('factory/factory.mjs');
+const stateDir = path.join(root, 'state'), bin = path.join(root, 'bin');
+const file = (p, v) => fs.writeFileSync(p, JSON.stringify(v));
+const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+for (const p of [stateDir, bin, path.join(root, 'projects'), path.join(root, 'trees'), path.join(root, 'codex', 'sessions')]) fs.mkdirSync(p, { recursive: true });
+const config = { projectsDir: path.join(root, 'projects'), workspacesDir: path.join(root, 'trees'), stateDir,
+  sectors: { projects: 'Projects', work: 'Work' }, stopAt: { five_hour: 80, seven_day: 90 },
+  jiyu: { model: 'haiku' }, roles: { manager: { cli: 'claude', model: 'haiku', effort: 'low' }, worker: { cli: 'claude', model: 'haiku', effort: 'low', prompt: 'worker' }, reviewer: { cli: 'claude', model: 'haiku', effort: 'low' } },
+  work: { sector: 'work', days: [1,2,3,4,5], from: '07:30', to: '15:30', zone: 'Asia/Dubai', others: { seven_day: 70, before: { from: '05:30', five_hour: 40 } } } };
+const configFile = path.join(root, 'config.json'); file(configFile, config);
+const clockFile = path.join(root, 'clock');
+const at = (time) => Date.parse(`2027-01-04T${time}:00+04:00`);
+const setTime = (time) => fs.writeFileSync(clockFile, String(typeof time === 'number' ? time : at(time)));
+setTime('08:00');
+fs.writeFileSync(path.join(root, 'clock.mjs'), `import fs from 'node:fs'; Date.now = () => Number(fs.readFileSync(process.env.TEST_CLOCK, 'utf8'));`);
+const executable = (name, text) => fs.writeFileSync(path.join(bin, name), `#!${process.execPath}\n${text}`, { mode: 0o755 });
+const log = path.join(root, 'hc.log'), liveFile = path.join(root, 'live.json');
+const live = (worker = true, manager = true) => file(liveFile, { terminals: [
+  ...(manager ? [{ address: 'boss', status: 'idle', turn: 1 }] : []),
+  ...(worker ? [{ address: 'worker', status: 'idle', turn: 1 }] : []),
+] });
+live();
+executable('hc', `const fs = require('node:fs'); const args = process.argv.slice(2);
+if(args[0]==='send' && args[1]==='worker' && process.env.TEST_BLOCK) { fs.writeFileSync(process.env.TEST_BLOCK,'entered'); while(fs.existsSync(process.env.TEST_BLOCK))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20); }
+fs.appendFileSync(process.env.TEST_LOG, JSON.stringify({args, terminal: process.env.HC_TERMINAL_ID})+'\\n');
+if (args[0] === 'ls') console.log(fs.readFileSync(process.env.TEST_LIVE, 'utf8'));
+else if (args[0] === 'get') console.log(JSON.stringify({state:'live', status:'working', turn:1}));
+else if (args[0] === 'run') console.log(JSON.stringify({address:'fresh'}));
+else if (args[0] === 'read') console.log('ready');
+`);
+// Automatic delivery children see an existing delivery. Explicit test deliveries remove its lock.
+executable('ps', `const args=process.argv.slice(2);
+if (args.includes('-axo')) console.log(process.ppid+' '+process.env.TEST_PARENT+' node\\n'+process.env.TEST_PARENT+' 1 /Applications/Herdr.app/Contents/MacOS/Herdr');
+else if (args.includes('-p')) { const pid=Number(args[args.indexOf('-p')+1]); try { if(pid!==1)process.kill(pid,0); else require('node:fs').appendFileSync(process.env.TEST_LOG,JSON.stringify({args:['delivery-skipped']})+'\\n'); console.log('factory jiyu deliver'); } catch {} }
+`);
+const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FACTORY_CONFIG: configFile, CODEX_HOME: path.join(root, 'codex'),
+  CLAUDE_CONFIG_DIR: path.join(root, 'claude'), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  HC_TERMINAL_ID: 'boss', TEST_PARENT: String(process.pid), TEST_CLOCK: clockFile, TEST_LOG: log, TEST_LIVE: liveFile,
+  NODE_OPTIONS: `--import=${path.join(root, 'clock.mjs')}`, TZ: 'Pacific/Honolulu' };
+Object.assign(process.env, env);
+Date.now = () => Number(fs.readFileSync(clockFile, 'utf8'));
+const module = await import(pathToFileURL(source));
+const stateFile = (p) => path.join(stateDir, p, 'state.json');
+const homeFile = path.join(stateDir, 'home.json');
+const task = (status = 'queued', id = 'one') => ({ id, status, title: 'Build a page', spec: 'Make a page', role: 'worker', after: [], rounds: 0, terminal: 'worker', issue: 2 });
+const issue = (id = 1) => ({ id, title: id === 1 ? 'Shop checkout' : 'Blog page', text: 'Fix a page', status: 'handed', thread: [], at: 1 });
+const state = (project, sector, tasks = []) => ({ project, sector, repo: path.join(root, 'projects', project), main: 'main',
+  status: 'active', manager: { terminal: 'boss' }, tasks, runs: 0, maxWorkers: 4, maxRuns: 40, handed: project === 'shop' ? [{issue:1, at:10, text:'Shop page'}] : [{issue:2, at:20, text:'Blog page'}] });
+const reset = (tasks = [task()]) => {
+  for (const p of ['shop', 'blog']) fs.mkdirSync(path.dirname(stateFile(p)), {recursive:true});
+  file(stateFile('shop'), state('shop', 'work'));
+  file(stateFile('blog'), state('blog', 'projects', tasks));
+  file(homeFile, { issues: [issue(), issue(2)] });
+  fs.writeFileSync(`${stateDir}-deliver.lock`, '1');
+  fs.writeFileSync(log, ''); live(); setTime('08:00');
+};
+const change = (p, fn) => { const s = read(stateFile(p)); fn(s); file(stateFile(p), s); };
+const home = (fn) => { const h = read(homeFile); fn(h); file(homeFile, h); };
+const cli = (...args) => spawnSync(process.execPath, [source, ...args], { env, encoding: 'utf8', timeout: 15_000 });
+const ok = (...args) => { const r = cli(...args); assert.equal(r.status, 0, r.stderr || r.stdout); return r.stdout; };
+const calls = () => fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+const saved = () => read(stateFile('blog')).tasks[0];
+try {
+  reset();
+  assert.equal(module.workTime().on, true);
+  assert.equal(module.workTime().until, at('15:30'));
+  assert.equal(module.workTime().next, at('15:30'));
+  assert.match(ok('work'),/Work hours: on until 15:30\. Ticket: 1: Shop checkout/);
+  assert.equal(module.held('blog'), true); assert.equal(module.held('shop'), false);
+  setTime('07:29'); assert.equal(module.workTime().on, false); assert.equal(module.workTime().next, at('07:30'));
+  setTime('07:30'); assert.equal(module.workTime().on, true);
+  setTime('15:30'); assert.equal(module.workTime().on, false);
+  setTime('16:00'); assert.equal(module.workTime().next, at('07:30')+86400000);
+  setTime(Date.parse('2027-01-09T08:00:00+04:00')); assert.equal(module.workTime().on, false);
+  setTime('08:00');
+  for (const status of ['waiting','complete','archived','yours','review']) {
+    home(h => h.issues[0].status = status); assert.equal(module.workTime().on, false, status);
+  }
+  home(h => h.issues[0].status = 'handed'); assert.equal(module.workTime().on, true);
+  home(h => h.issues[0].hold = true); assert.equal(module.workTime().on, false);
+  home(h => h.issues[0].hold = false); assert.equal(module.workTime().on, true);
+  change('shop', s => s.handed[0].won = 1); assert.equal(module.workTime().on, false);
+  change('shop', s => delete s.handed[0].won); assert.equal(module.workTime().on, true);
+  change('shop', s => s.sector = 'projects'); assert.equal(module.workTime().on, false);
+  change('shop', s => s.sector = 'work'); assert.equal(module.workTime().on, true);
+  change('shop', s => s.handed = []); assert.equal(module.workTime().on, false);
+  change('shop', s => s.handed = [{issue:1,at:10}]); assert.equal(module.workTime().on, true);
+  home(h => h.issues.push({...issue(3), urgent:true, title:'Shop urgent'}));
+  change('shop', s => s.handed.push({issue:3,at:30})); assert.equal(module.workTime().title, 'Shop urgent');
+  home(h => delete h.issues[2].urgent); assert.equal(module.workTime().issue, 1);
+  change('blog', s => delete s.sector); assert.equal(module.held('blog'), true);
+  console.log('worktime: clock, zone, sleep boundaries, ticket lifecycle, sectors and priority passed');
+
+  for (const [command, status] of [['start','queued'],['submit','working'],['review','submitted'],['rework','changes'],['sync','approved']]) {
+    for (const alive of [true,false]) {
+      reset([task(status)]); live(alive);
+      const extra = command === 'rework' ? ['Use two words exactly'] : [];
+      for (let i=0; i<2; i++) {
+        setTime(at('08:00')+i*1000);
+        const args = [command,'one',...extra,'--project','blog','--anyway',...(i ? ['--role','worker','--effort','low'] : [])];
+        assert.match(ok(...args), /Held until 15:30.*end your turn/);
+        assert.deepEqual(saved().held.argv, args.slice(1));
+        assert.equal(saved().held.at,Date.now());
+        assert.equal(saved().status, status); assert.equal(saved().held.command, command);
+      }
+      assert.equal(calls().filter(c => ['send','run','kill','rm','wait'].includes(c.args[0])).length, 0);
+      assert.equal(read(stateFile('blog')).runs, 0);
+      assert.match(ok('status','--project','blog'), /held until 15:30, starts by itself/);
+    }
+    reset([task('done')]); assert.notEqual(cli(command,'one','--project','blog').status, 0);
+    assert.equal(saved().held, undefined);
+  }
+  reset(); ok('start','one','--project','blog'); assert.match(ok('wait','--project','blog'), /Only held tasks remain/);
+  assert.equal(module.deliveryPause(),15_000);
+  change('blog',s=>s.manager.mail=[{id:'missing',at:Date.now(),text:'Later'}]);live(true,false);
+  assert.equal(module.deliveryPause(),15_000);live();assert.equal(module.deliveryPause(),3000);
+  change('blog',s=>delete s.manager.mail);
+  assert.equal(JSON.parse(ok('status','--all')).find(s => s.project==='blog').held, true);
+  assert.equal(JSON.parse(ok('home')).work.on, true);
+  for (const args of [['new','notes','--brief','A page'],['adopt','notes','--brief','A page'],['hire','editor','--title','Editor','--duty','Pages','--project','blog'],['dig','A page?','--project','blog']]) {
+    for (let i=0;i<2;i++) { const r=cli(...args); assert.notEqual(r.status,0); assert.match(r.stderr,/Held until 15:30 because work comes first/); }
+  }
+  assert.equal(fs.existsSync(path.join(root,'projects','notes')),false);
+  for (const args of [['stop','one'],['stop','--all'],['archive','one'],['edit','one','--title','Changed page']]) {
+    reset(); ok('start','one','--project','blog'); ok(...args,'--project','blog'); assert.equal(saved().held,undefined);
+  }
+  for (const action of ['hold','done']) {
+    reset(); ok('start','one','--project','blog');
+    ok('home',action,'2'); assert.equal(saved().held,undefined);
+    if(action==='hold') { ok('home','resume','2'); assert.equal(saved().held,undefined); }
+  }
+  console.log('worktime: held gates twice with live/gone agents, status, wait, refusal and cancellation passed');
+
+  // A live rework exercises the normal command and its actual message transport.
+  const prepareRelease = () => {
+    reset([task('changes')]); change('blog',s=>s.tasks[0].notes='Fix the page');
+    fs.mkdirSync(path.join(root,'trees','blog','one'),{recursive:true});
+    ok('rework','one','Exact notes: keep spaces','--project','blog','--anyway');
+  };
+  for (const closed of ['complete','archived','hold']) {
+    reset([task('changes')]);
+    home(h => { if(closed==='hold')h.issues[1].hold=true;else h.issues[1].status=closed; });
+    ok('rework','one','Requested follow-up','--project','blog');
+    module.carry(); assert.ok(saved().held, `already ${closed}: keep the accepted command`);
+    // An unrelated Home write must not sweep a command accepted after closure either.
+    ok('home','hold','1'); assert.ok(saved().held);
+    module.carry(); assert.equal(saved().status,'working'); assert.equal(saved().held,undefined);
+    assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker'&&c.args[2].includes('Requested follow-up')).length,1);
+  }
+  reset(); ok('home','hold','2'); ok('start','one','--project','blog');
+  ok('home','reject','2'); assert.equal(saved().held,undefined);
+  console.log('worktime: only issue closure transitions cancel held commands; already closed issues replay');
+
+  prepareRelease(); setTime('15:31'); live(true,false);
+  ok('rework','one','NEW NOTES','--project','blog'); assert.equal(saved().held,undefined);
+  change('blog',s=>s.tasks[0].status='approved');live();module.carry();
+  assert.equal(saved().status,'approved');
+  assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker').length,1);
+  assert.match(calls().find(c=>c.args[0]==='send'&&c.args[1]==='worker').args[2],/NEW NOTES/);
+  assert.equal(calls().filter(c=>c.args[2]?.includes('Work hours released')).length,0);
+  for (const end of ['time','ticket','let']) {
+    prepareRelease();
+    if(end==='time')setTime('15:31');
+    if(end==='ticket')home(h=>h.issues[0].status='complete');
+    if(end==='let')ok('work','let','blog','Broken live service');else module.carry();
+    assert.equal(saved().held,undefined); assert.equal(saved().status,'working');
+    const sent=calls().filter(c=>c.args[0]==='send' && c.args[1]==='worker');
+    assert.equal(sent.length,1,end); assert.match(sent[0].args[2],/Exact notes: keep spaces/); assert.equal(sent[0].terminal,'boss');
+    assert.equal(calls().filter(c=>c.args[0]==='send' && c.args[2]?.includes('Work hours released')).length,1);
+    module.carry(); assert.equal(calls().filter(c=>c.args[0]==='send' && c.args[1]==='worker').length,1);
+  }
+  prepareRelease(); setTime('15:31'); live(true,false);
+  const folder=path.dirname(stateFile('blog'));
+  const snapshot=()=>['',...fs.readdirSync(folder)].map(name=>{
+    const p=path.join(folder,name),stat=fs.statSync(p,{bigint:true});
+    return [name,String(stat.mtimeNs),stat.isFile()?fs.readFileSync(p,'utf8'):null];
+  });
+  const unchanged=snapshot();
+  for(let i=0;i<3;i++) { module.carry(); assert.deepEqual(snapshot(),unchanged,'absent manager: no transient project lock or state writes'); }
+  assert.ok(saved().held);
+  live(); module.carry(); assert.equal(saved().held,undefined);
+  prepareRelease(); ok('work','let','blog','Broken live service'); setTime(at('08:00')+86400000); assert.equal(module.held('blog'),true);
+  assert.equal(JSON.parse(ok('home')).work.let.length,0);
+  setTime('08:00'); ok('work','let','blog','Broken service'); ok('work','let','blog','--none'); assert.equal(module.held('blog'),true);
+  // Replay rechecks dependencies, collects refusals with the reason, and claims oldest first.
+  reset([task('queued','first'),task('queued','second')]);
+  change('blog',s=>{s.tasks[0].after=['second'];s.tasks[1].after=['first'];});
+  ok('start','second','--project','blog'); setTime(at('08:00')+1); ok('start','first','--project','blog');
+  setTime('15:31'); module.carry();
+  const summary=calls().find(c=>c.args[0]==='send' && c.args[2]?.includes('Work hours released')).args[2];
+  assert.ok(summary.indexOf('second: start refused') < summary.indexOf('first: start refused')); assert.match(summary,/waits for/);
+  reset(); change('blog',s=>s.tasks[0].heldRun={pid:2147483647,command:'start'}); module.carry();
+  assert.match(calls().find(c=>c.args[0]==='send').args[2],/may not have started/); assert.equal(saved().heldRun,undefined);
+  console.log('worktime: time/ticket/let release, exact arguments and caller, manager absence, expiry, refusal order and crash warning passed');
+
+  const until = async (test) => { for(let i=0;i<200;i++) { if(test())return; await new Promise(r=>setTimeout(r,20)); } assert.fail('scratch process did not reach the expected state'); };
+  const runner = path.join(root,'carry.mjs'); fs.writeFileSync(runner, `import {carry} from ${JSON.stringify(pathToFileURL(source).href)}; carry();`);
+  prepareRelease(); setTime('15:31');
+  const runCarry = () => new Promise((resolve,reject)=>{ const p=spawn(process.execPath,[runner],{env,stdio:'ignore'});p.on('error',reject);p.on('exit',code=>code===0?resolve():reject(new Error('carry exit '+code))); });
+  await Promise.all([runCarry(),runCarry()]);
+  assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker').length,1);
+  assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[2]?.includes('Work hours released')).length,1);
+  // Kill the real delivery loop while the command is held; the next CLI command restarts it.
+  prepareRelease(); await until(()=>calls().some(c=>c.args[0]==='delivery-skipped')); fs.rmSync(`${stateDir}-deliver.lock`);
+  const delivery=spawn(process.execPath,[source,'jiyu','deliver'],{env,stdio:'ignore'});
+  await until(()=>fs.existsSync(`${stateDir}-deliver.lock`) && Number(fs.readFileSync(`${stateDir}-deliver.lock`,'utf8'))===delivery.pid);
+  delivery.kill('SIGKILL'); await new Promise(r=>delivery.once('exit',r));
+  setTime('15:31'); ok('status','--project','blog');
+  await until(()=>saved().status==='working' && calls().some(c=>c.args[2]?.includes('Work hours released')));
+  assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker').length,1);
+  await until(()=>!fs.existsSync(`${stateDir}-deliver.lock`));
+  console.log('worktime: simultaneous delivery claims and killed-loop restart through the next command passed');
+  prepareRelease();setTime('15:31');
+  const block=path.join(root,'block-send');
+  const claimed=spawn(process.execPath,[runner],{env:{...env,TEST_BLOCK:block},stdio:'ignore'});
+  await until(()=>fs.existsSync(block));assert.equal(saved().heldRun.pid,claimed.pid);assert.equal(saved().held,undefined);
+  claimed.kill('SIGKILL');await new Promise(r=>claimed.once('exit',r));
+  fs.rmSync(block);await until(()=>saved().status==='working');module.carry();
+  assert.equal(saved().heldRun,undefined);assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker').length,1);
+  assert.match(calls().find(c=>c.args[2]?.includes('may not have started')).args[2],/Check status before starting it again/);
+  console.log('worktime: killed after claim, no duplicate replay, durable uncertainty notice passed');
+
+  const repo = path.join(root,'projects','blog'), tree = path.join(root,'trees','blog','one');
+  const git = (...args) => { const r=spawnSync('git',['-c','user.name=Factory Test','-c','user.email=factory@example.invalid','-c','commit.gpgsign=false',...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout; };
+  git('init','-q','-b','main',repo); fs.writeFileSync(path.join(repo,'page.txt'),'Page\n');git('-C',repo,'add','.');git('-C',repo,'commit','-q','-m','test: add page');
+  git('-C',repo,'config','user.name','Factory Test');git('-C',repo,'config','user.email','factory@example.invalid');
+  fs.rmSync(tree,{recursive:true,force:true});git('-C',repo,'worktree','add','-q',tree,'-b','factory/one','main');
+  for (const [command,status,expected] of [['start','queued','working'],['review','submitted','review'],['rework','changes','working'],['sync','approved','working'],['submit','working','review']]) for (const alive of [true,false]) {
+    reset([task(status)]);
+    live(alive);
+    change('blog',s=>s.tasks[0].notes='Fix the page');
+    fs.writeFileSync(path.join(stateDir,'blog','one.report.md'),'Page checked.');
+    fs.writeFileSync(path.join(tree,'.factory-report.md'),'Page checked.');
+    if(command==='submit')fs.writeFileSync(path.join(tree,'page.txt'),'Page changed\n');
+    ok(command,'one','--project','blog','--anyway');setTime('15:31');module.carry();
+    assert.equal(saved().status,expected,command);
+    assert.equal(saved().held,undefined);
+  }
+  // maxWorkers is checked on replay, after the command was accepted as held.
+  reset([task(),{...task('working','busy'),terminal:'busy'}]);change('blog',s=>s.maxWorkers=1);
+  ok('start','one','--project','blog');setTime('15:31');
+  file(liveFile,{terminals:[{address:'boss',status:'idle',turn:1},{address:'busy',status:'working',turn:1}]});
+  module.carry();assert.equal(saved().status,'queued');assert.match(calls().find(c=>c.args[0]==='send').args[2],/1 agents are already working/);
+  console.log('worktime: every held task command replayed through real scratch Git worktrees; maxWorkers rechecked');
+
+  for (const command of ['start','submit','review','rework','sync']) {
+    const status={start:'queued',submit:'working',review:'submitted',rework:'changes',sync:'approved'}[command];
+    reset([task(status)]); change('blog',s=>s.tasks[0].notes='Fix the page');
+    fs.writeFileSync(path.join(tree,'.factory-report.md'),'Page checked.');
+    fs.writeFileSync(path.join(stateDir,'blog','one.report.md'),'Page checked.');
+    ok(command,'one','--project','blog','--anyway');setTime('15:31');
+    ok(command,'one','--project','blog','--anyway');assert.equal(saved().held,undefined,command);
+  }
+  reset([task('approved')]);ok('sync','one','--project','blog');
+  change('blog',s=>s.tasks[0].reviewed=git('-C',tree,'rev-parse','HEAD').trim());
+  ok('merge','one','--project','blog','--no-check');assert.equal(saved().status,'done');assert.equal(saved().held,undefined);
+  assert.doesNotMatch(ok('status','--project','blog'),/held until/);
+  setTime('15:31');module.carry();assert.equal(calls().filter(c=>c.args[2]?.includes('Work hours released')).length,0);
+  if(!fs.existsSync(tree))git('-C',repo,'worktree','add','-q',tree,'factory/one');
+  console.log('worktime: manual task commands supersede held commands; merge cancels a held sync');
+
+  reset([task('queued','one'),task('queued','two'),task('queued','three'),task('queued','zzz')]);
+  change('blog',s=>{s.managers=[{id:'editor',terminal:'editorboss'}];for(const t of s.tasks){t.after=['zzz'];if(t.id!=='three')t.manager='editor';}});
+  const editorEnv={...env,HC_TERMINAL_ID:'editorboss'};
+  for(const id of ['one','two']) {
+    const r=spawnSync(process.execPath,[source,'start',id,'--project','blog'],{env:editorEnv,encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);assert.equal(read(stateFile('blog')).tasks.find(t=>t.id===id).held.manager,'editor');
+  }
+  ok('start','three','--project','blog');setTime('15:31');
+  file(liveFile,{terminals:[{address:'boss',status:'idle',turn:1},{address:'editorboss',status:'idle',turn:1}]});
+  module.carry();module.carry();
+  const notices=calls().filter(c=>c.args[0]==='send'&&c.args[2]?.includes('Work hours released'));
+  assert.equal(notices.length,2);
+  const editorNotice=notices.find(c=>c.args[1]==='editorboss').args[2];
+  assert.match(editorNotice,/one: start refused: one waits for zzz/);assert.match(editorNotice,/two: start refused: two waits for zzz/);
+  assert.doesNotMatch(editorNotice,/three:/);assert.match(notices.find(c=>c.args[1]==='boss').args[2],/three: start refused/);
+  reset();change('blog',s=>{s.managers=[{id:'editor',terminal:'editorboss'}];s.tasks[0].heldRun={manager:'editor',pid:2147483647,command:'start'};});
+  file(liveFile,{terminals:[{address:'editorboss',status:'idle',turn:1}]});module.carry();
+  assert.equal(calls().find(c=>c.args[2]?.includes('may not have started')).args[1],'editorboss');
+  reset();change('blog',s=>s.workResults=['one: start refused: one waits for zzz.']);module.carry();
+  assert.match(calls().find(c=>c.args[1]==='boss').args[2],/one: start refused/);
+  reset();change('blog',s=>{
+    s.managers=[{id:'editor',terminal:'editorboss'}];s.tasks[0].manager='editor';
+    s.tasks[0].heldRun={manager:'editor',pid:2147483647,command:'start'};
+    s.workResults=[{manager:'editor',text:'two: start refused: two waits for zzz.'}];
+  });
+  ok('retire','editor','--project','blog');module.carry();
+  const inherited=calls().find(c=>c.args[2]?.includes('Work hours released'));
+  assert.equal(inherited.args[1],'boss');assert.match(inherited.args[2],/two: start refused/);assert.match(inherited.args[2],/may not have started/);
+  console.log('worktime: one summary per originating manager, including crash warnings');
+
+  reset([task('working')]);
+  change('blog',s=>{
+    s.tasks[0].sessions={terminal:{terminal:'worker',cli:'claude',id:'cut',at:at('07:00')}};
+    s.tasks[0].runs=[{role:'worker',model:'haiku',effort:'low'}];
+  });
+  const sessionDir=path.join(env.CLAUDE_CONFIG_DIR,'projects',fs.realpathSync(tree).replace(/[^a-zA-Z0-9]/g,'-'));
+  fs.mkdirSync(sessionDir,{recursive:true});
+  fs.writeFileSync(path.join(sessionDir,'cut.jsonl'),JSON.stringify({type:'system',content:'Usage limit reached',timestamp:new Date(at('07:00')).toISOString()})+'\n');
+  for(let i=0;i<2;i++)ok('start','one','--project','blog','--anyway');
+  assert.equal(calls().filter(c=>c.args[0]==='send').length,0);
+  setTime('15:31');module.carry();
+  assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker').length,1);
+  assert.equal(saved().sessions.terminal.told,Date.now());assert.equal(read(stateFile('blog')).runs,0);
+  reset();live(false);
+  change('blog',s=>{s.managers=[{id:'editor',terminal:'editorboss'}];s.tasks[0].manager='editor';});
+  const hired=spawnSync(process.execPath,[source,'start','one','--project','blog','--manager','editor'],{env:{...env,HC_TERMINAL_ID:'editorboss'},encoding:'utf8'});
+  assert.equal(hired.status,0,hired.stderr);assert.equal(saved().held.manager,'editor');
+  ok('retire','editor','--project','blog');setTime('15:31');module.carry();
+  assert.equal(saved().held,undefined);assert.equal(saved().status,'working');
+  console.log('worktime: live cut-off resume and held work inherited from a retired manager passed');
+
+  reset(); setTime('06:00');
+  assert.equal(module.projectStopAt('blog','five_hour'),40); assert.equal(module.projectStopAt('blog','seven_day'),70);
+  assert.equal(module.projectStopAt('shop','five_hour'),80); assert.equal(module.projectStopAt('shop','seven_day'),90);
+  setTime('05:29'); assert.equal(module.projectStopAt('blog','five_hour'),80);
+  setTime('07:30'); assert.equal(module.projectStopAt('blog','five_hour'),80);
+  setTime(Date.parse('2027-01-09T06:00:00+04:00')); assert.equal(module.projectStopAt('blog','five_hour'),80);
+  setTime('06:00'); fs.mkdirSync(`${stateDir}-limits`);
+  file(path.join(`${stateDir}-limits`,'reading.json'),{at:Date.now(),five_hour:{used_percentage:45,resets_at:at('10:00')/1000}});
+  live(false);assert.equal(module.nextReset(read(stateFile('blog')),'manager'),at('07:30')+60_000);live();
+  const refused=cli('start','one','--project','blog'); assert.notEqual(refused.status,0); assert.match(refused.stderr,/before-work limit ends 07:30/);
+  assert.match(ok('limits','--project','blog'),/5h 40%, week 70%/);
+  assert.match(cli('dig','Which page?','--project','blog').stderr,/before-work limit ends 07:30/);
+  reset();ok('start','one','--project','blog');
+  file(path.join(`${stateDir}-limits`,'reading.json'),{at:Date.now(),seven_day:{used_percentage:75,resets_at:(at('15:30')+86400000)/1000}});
+  setTime('15:31');module.carry();assert.equal(saved().status,'queued');assert.match(calls().find(c=>c.args[0]==='send').args[2],/75%.*weekly limit/);
+  fs.rmSync(path.join(`${stateDir}-limits`,'reading.json'));
+  // Rework remains at 100%, even before work.
+  prepareRelease(); setTime('06:00');
+  file(path.join(`${stateDir}-limits`,'reading.json'),{at:Date.now(),five_hour:{used_percentage:85,resets_at:at('10:00')/1000},seven_day:{used_percentage:95,resets_at:(at('15:30')+86400000)/1000}});
+  ok('rework','one','Fix it','--project','blog'); assert.equal(saved().status,'working');
+  console.log('worktime: lower project limits, before boundaries and refusal time, rework 100% passed');
+
+  for (const [key,value] of [['sector','missing'],['days',[0]],['from','25:00'],['to','06:00'],['zone','Nowhere/Here'],['others',{seven_day:101}],['others',{seven_day:70,before:{from:'08:00',five_hour:40}}]]) {
+    file(configFile,{...config,work:{...config.work,[key]:value}}); const r=cli('config'); assert.notEqual(r.status,0); assert.match(r.stderr,/Cannot read/);
+  }
+  const missingSectors = {...config}; delete missingSectors.sectors; file(configFile,missingSectors);
+  assert.match(cli('config').stderr,/Work sector must be an id from sectors/);
+  file(configFile,config);
+  file(path.join(root,'config.local.json'),{work:{others:{seven_day:60}}});
+  assert.equal(JSON.parse(ok('config')).work.others.seven_day,60);
+  fs.rmSync(path.join(root,'config.local.json'));
+  console.log('worktime: invalid settings refused');
+
+  reset(); const plain={...config}; delete plain.work; file(configFile,plain);
+  assert.equal(JSON.parse(ok('home')).work,null);
+  assert.equal(Object.hasOwn(JSON.parse(ok('status','--all'))[0],'held'),false);
+  assert.match(ok('limits','--project','blog'),/5h 80%, week 90%/);
+  if (fs.existsSync('.git')) {
+  const baseline=spawnSync('git',['show','main:factory/factory.mjs'],{encoding:'utf8'});
+  assert.equal(baseline.status,0,baseline.stderr);
+  const before=path.join(root,'before.mjs');fs.writeFileSync(before,baseline.stdout);
+  for(const args of [['config'],['limits','--project','blog'],['status','--project','blog'],['status','--all'],['wait','--project','blog']]) {
+    const old=spawnSync(process.execPath,[before,...args],{env,encoding:'utf8',timeout:15_000}), now=cli(...args);
+    assert.equal(now.status,old.status);assert.equal(now.stdout,old.stdout,args.join(' '));assert.equal(now.stderr,old.stderr);
+  }
+  const oldHome=spawnSync(process.execPath,[before,'home'],{env,encoding:'utf8'});
+  const newHome=JSON.parse(ok('home'));assert.equal(newHome.work,null);delete newHome.work;
+  assert.deepEqual(newHome,JSON.parse(oldHome.stdout));
+  console.log('worktime: absent setting matches main byte for byte; Home adds the required work:null field');
+  } else console.log('worktime: absent setting invariants passed; byte comparison needs Git history and runs in the checkout');
+} finally {
+  fs.rmSync(root,{recursive:true,force:true});
+}
+WORKTIME

@@ -108,6 +108,40 @@ The layout started as [realtonypark/herdr-factory](https://github.com/realtonypa
   there. An agent stopped mid-task leaves only the notice "Usage limit reached": if a Claude Code
   update rewords it, that agent looks finished again.
 
+## Work hours
+
+Optional `work` settings reserve AI usage for work while a handed Home ticket has an unfinished
+holder in the work sector. Days are 1 (Monday) through 7 (Sunday); times use the named zone.
+
+```json
+{
+  "sectors": { "work": "Work", "projects": "Projects" },
+  "work": {
+    "sector": "work",
+    "days": [1, 2, 3, 4, 5],
+    "from": "07:30",
+    "to": "15:30",
+    "zone": "Asia/Dubai",
+    "others": { "seven_day": 70, "before": { "from": "05:30", "five_hour": 40 } }
+  }
+}
+```
+
+Other projects keep one held start, submit, review, rework or sync per task. It starts by itself
+when work hours end, the last open work ticket ends, or the project is let through. Running agents
+finish as usual. Stop, archive, edit, or closing or holding the task's issue drops its held command;
+after edit the manager starts it again. Commands accepted after an issue was closed or held still
+wait and run. Finishing a task drops its held command; a task command that passes the hold replaces
+the older one. Each manager gets a summary of its own released commands. Digs, new projects,
+adoption and hiring are refused during the hold. `--anyway` only passes usage limits.
+
+`factory work` shows the rule, ticket, held commands and exceptions. For a broken live service, the
+person or Jiyu can run `factory work let blog "Restore the live service"`;
+`factory work let blog --none` removes it. An exception expires at that day's work end. Outside
+projects also use the lower weekly line at all times and the lower 5-hour line before work on listed
+days. Reviews and rework keep their 100% lines. With no `work` setting, the existing limits and
+starts apply.
+
 ## Free model (trial)
 
 The `free` role runs a task on OpenCode 2 with a free model, for small tasks in public repositories
