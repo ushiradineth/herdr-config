@@ -1513,8 +1513,8 @@ export default class FactoryHome extends View {
 
   managerChat(t, x) {
     const life = x.id === "life";
-    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(life ? 16 : 0).pb(16).gap(14)
-      .when(life, (el) => el.child(this.managerHeader(t, x)))
+    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(16).pb(16).gap(14)
+      .child(this.managerHeader(t, x))
       .child(this.conversation(t, x).flex_1())
       .when(life && Boolean(this.life.error || this.life.readError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.life.error || this.life.readError)))
       .child(this.writing(t, life ? this.life.input : this.replies.get(x.id), x.id));
@@ -1673,10 +1673,6 @@ export default class FactoryHome extends View {
       .when(Boolean(open), (el) => el.child(this.chat(t, open)))
       .when(empty, (el) => el.child(this.arrivingNothing(t)))
       .child(open || empty ? root.w_2_5().flex_none().border_l_1().border_color(t.border) : root.flex_1().min_w(0));
-    return open && (open.manager || open.id === "jiyu")
-      ? v_flex().size_full().min_h(0).bg(t.background)
-        .child(div().w_full().flex_none().px(24).pt(16).pb(14).child(this.managerHeader(t, open)))
-        .child(content.flex_1())
-      : content;
+    return content;
   }
 }
