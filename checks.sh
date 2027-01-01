@@ -147,11 +147,6 @@ try {
   for (const args of [['stop','one'],['stop','--all'],['archive','one'],['edit','one','--title','Changed page']]) {
     reset(); ok('start','one','--project','blog'); ok(...args,'--project','blog'); assert.equal(saved().held,undefined);
   }
-  for (const state of ['complete','archived','hold']) {
-    reset(); ok('start','one','--project','blog');
-    home(h => { if(state==='hold')h.issues[1].hold=true;else h.issues[1].status=state; });
-    module.passHeld(); assert.equal(saved().held,undefined);
-  }
   for (const action of ['hold','done']) {
     reset(); ok('start','one','--project','blog');
     ok('home',action,'2'); assert.equal(saved().held,undefined);
@@ -165,6 +160,27 @@ try {
     fs.mkdirSync(path.join(root,'trees','blog','one'),{recursive:true});
     ok('rework','one','Exact notes: keep spaces','--project','blog','--anyway');
   };
+  for (const closed of ['complete','archived','hold']) {
+    reset([task('changes')]);
+    home(h => { if(closed==='hold')h.issues[1].hold=true;else h.issues[1].status=closed; });
+    ok('rework','one','Requested follow-up','--project','blog');
+    module.carry(); assert.ok(saved().held, `already ${closed}: keep the accepted command`);
+    // An unrelated Home write must not sweep a command accepted after closure either.
+    ok('home','hold','1'); assert.ok(saved().held);
+    module.carry(); assert.equal(saved().status,'working'); assert.equal(saved().held,undefined);
+    assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker'&&c.args[2].includes('Requested follow-up')).length,1);
+  }
+  reset(); ok('home','hold','2'); ok('start','one','--project','blog');
+  ok('home','reject','2'); assert.equal(saved().held,undefined);
+  console.log('worktime: only issue closure transitions cancel held commands; already closed issues replay');
+
+  prepareRelease(); setTime('15:31'); live(true,false);
+  ok('rework','one','NEW NOTES','--project','blog'); assert.equal(saved().held,undefined);
+  change('blog',s=>s.tasks[0].status='approved');live();module.carry();
+  assert.equal(saved().status,'approved');
+  assert.equal(calls().filter(c=>c.args[0]==='send'&&c.args[1]==='worker').length,1);
+  assert.match(calls().find(c=>c.args[0]==='send'&&c.args[1]==='worker').args[2],/NEW NOTES/);
+  assert.equal(calls().filter(c=>c.args[2]?.includes('Work hours released')).length,0);
   for (const end of ['time','ticket','let']) {
     prepareRelease();
     if(end==='time')setTime('15:31');
@@ -176,7 +192,15 @@ try {
     assert.equal(calls().filter(c=>c.args[0]==='send' && c.args[2]?.includes('Work hours released')).length,1);
     module.carry(); assert.equal(calls().filter(c=>c.args[0]==='send' && c.args[1]==='worker').length,1);
   }
-  prepareRelease(); setTime('15:31'); live(true,false); module.carry(); assert.ok(saved().held);
+  prepareRelease(); setTime('15:31'); live(true,false);
+  const folder=path.dirname(stateFile('blog'));
+  const snapshot=()=>['',...fs.readdirSync(folder)].map(name=>{
+    const p=path.join(folder,name),stat=fs.statSync(p,{bigint:true});
+    return [name,String(stat.mtimeNs),stat.isFile()?fs.readFileSync(p,'utf8'):null];
+  });
+  const unchanged=snapshot();
+  for(let i=0;i<3;i++) { module.carry(); assert.deepEqual(snapshot(),unchanged,'absent manager: no transient project lock or state writes'); }
+  assert.ok(saved().held);
   live(); module.carry(); assert.equal(saved().held,undefined);
   prepareRelease(); ok('work','let','blog','Broken live service'); setTime(at('08:00')+86400000); assert.equal(module.held('blog'),true);
   assert.equal(JSON.parse(ok('home')).work.let.length,0);
@@ -222,6 +246,7 @@ try {
   const repo = path.join(root,'projects','blog'), tree = path.join(root,'trees','blog','one');
   const git = (...args) => { const r=spawnSync('git',['-c','user.name=Factory Test','-c','user.email=factory@example.invalid','-c','commit.gpgsign=false',...args],{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return r.stdout; };
   git('init','-q','-b','main',repo); fs.writeFileSync(path.join(repo,'page.txt'),'Page\n');git('-C',repo,'add','.');git('-C',repo,'commit','-q','-m','test: add page');
+  git('-C',repo,'config','user.name','Factory Test');git('-C',repo,'config','user.email','factory@example.invalid');
   fs.rmSync(tree,{recursive:true,force:true});git('-C',repo,'worktree','add','-q',tree,'-b','factory/one','main');
   for (const [command,status,expected] of [['start','queued','working'],['review','submitted','review'],['rework','changes','working'],['sync','approved','working'],['submit','working','review']]) for (const alive of [true,false]) {
     reset([task(status)]);
@@ -240,6 +265,52 @@ try {
   file(liveFile,{terminals:[{address:'boss',status:'idle',turn:1},{address:'busy',status:'working',turn:1}]});
   module.carry();assert.equal(saved().status,'queued');assert.match(calls().find(c=>c.args[0]==='send').args[2],/1 agents are already working/);
   console.log('worktime: every held task command replayed through real scratch Git worktrees; maxWorkers rechecked');
+
+  for (const command of ['start','submit','review','rework','sync']) {
+    const status={start:'queued',submit:'working',review:'submitted',rework:'changes',sync:'approved'}[command];
+    reset([task(status)]); change('blog',s=>s.tasks[0].notes='Fix the page');
+    fs.writeFileSync(path.join(tree,'.factory-report.md'),'Page checked.');
+    fs.writeFileSync(path.join(stateDir,'blog','one.report.md'),'Page checked.');
+    ok(command,'one','--project','blog','--anyway');setTime('15:31');
+    ok(command,'one','--project','blog','--anyway');assert.equal(saved().held,undefined,command);
+  }
+  reset([task('approved')]);ok('sync','one','--project','blog');
+  change('blog',s=>s.tasks[0].reviewed=git('-C',tree,'rev-parse','HEAD').trim());
+  ok('merge','one','--project','blog','--no-check');assert.equal(saved().status,'done');assert.equal(saved().held,undefined);
+  assert.doesNotMatch(ok('status','--project','blog'),/held until/);
+  setTime('15:31');module.carry();assert.equal(calls().filter(c=>c.args[2]?.includes('Work hours released')).length,0);
+  if(!fs.existsSync(tree))git('-C',repo,'worktree','add','-q',tree,'factory/one');
+  console.log('worktime: manual task commands supersede held commands; merge cancels a held sync');
+
+  reset([task('queued','one'),task('queued','two'),task('queued','three'),task('queued','zzz')]);
+  change('blog',s=>{s.managers=[{id:'editor',terminal:'editorboss'}];for(const t of s.tasks){t.after=['zzz'];if(t.id!=='three')t.manager='editor';}});
+  const editorEnv={...env,HC_TERMINAL_ID:'editorboss'};
+  for(const id of ['one','two']) {
+    const r=spawnSync(process.execPath,[source,'start',id,'--project','blog'],{env:editorEnv,encoding:'utf8'});
+    assert.equal(r.status,0,r.stderr);assert.equal(read(stateFile('blog')).tasks.find(t=>t.id===id).held.manager,'editor');
+  }
+  ok('start','three','--project','blog');setTime('15:31');
+  file(liveFile,{terminals:[{address:'boss',status:'idle',turn:1},{address:'editorboss',status:'idle',turn:1}]});
+  module.carry();module.carry();
+  const notices=calls().filter(c=>c.args[0]==='send'&&c.args[2]?.includes('Work hours released'));
+  assert.equal(notices.length,2);
+  const editorNotice=notices.find(c=>c.args[1]==='editorboss').args[2];
+  assert.match(editorNotice,/one: start refused: one waits for zzz/);assert.match(editorNotice,/two: start refused: two waits for zzz/);
+  assert.doesNotMatch(editorNotice,/three:/);assert.match(notices.find(c=>c.args[1]==='boss').args[2],/three: start refused/);
+  reset();change('blog',s=>{s.managers=[{id:'editor',terminal:'editorboss'}];s.tasks[0].heldRun={manager:'editor',pid:2147483647,command:'start'};});
+  file(liveFile,{terminals:[{address:'editorboss',status:'idle',turn:1}]});module.carry();
+  assert.equal(calls().find(c=>c.args[2]?.includes('may not have started')).args[1],'editorboss');
+  reset();change('blog',s=>s.workResults=['one: start refused: one waits for zzz.']);module.carry();
+  assert.match(calls().find(c=>c.args[1]==='boss').args[2],/one: start refused/);
+  reset();change('blog',s=>{
+    s.managers=[{id:'editor',terminal:'editorboss'}];s.tasks[0].manager='editor';
+    s.tasks[0].heldRun={manager:'editor',pid:2147483647,command:'start'};
+    s.workResults=[{manager:'editor',text:'two: start refused: two waits for zzz.'}];
+  });
+  ok('retire','editor','--project','blog');module.carry();
+  const inherited=calls().find(c=>c.args[2]?.includes('Work hours released'));
+  assert.equal(inherited.args[1],'boss');assert.match(inherited.args[2],/two: start refused/);assert.match(inherited.args[2],/may not have started/);
+  console.log('worktime: one summary per originating manager, including crash warnings');
 
   reset([task('working')]);
   change('blog',s=>{

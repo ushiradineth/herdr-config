@@ -130,8 +130,10 @@ holder in the work sector. Days are 1 (Monday) through 7 (Sunday); times use the
 Other projects keep one held start, submit, review, rework or sync per task. It starts by itself
 when work hours end, the last open work ticket ends, or the project is let through. Running agents
 finish as usual. Stop, archive, edit, or closing or holding the task's issue drops its held command;
-after edit the manager starts it again. Digs, new projects, adoption and hiring are refused during
-the hold. `--anyway` only passes usage limits.
+after edit the manager starts it again. Commands accepted after an issue was closed or held still
+wait and run. Finishing a task drops its held command; a task command that passes the hold replaces
+the older one. Each manager gets a summary of its own released commands. Digs, new projects,
+adoption and hiring are refused during the hold. `--anyway` only passes usage limits.
 
 `factory work` shows the rule, ticket, held commands and exceptions. For a broken live service, the
 person or Jiyu can run `factory work let blog "Restore the live service"`;

@@ -1135,7 +1135,8 @@ commands.retire = ({ values, positionals: [id] }) => {
   const { moved, resting } = mutate(project, (s) => {
     const mine = s.tasks.filter((t) => ownerOf(t) === id), resting = mine.flatMap((t) => [t.terminal, t.reviewer]);
     for (const t of mine) { delete t.manager; t.terminal = null; t.reviewer = null; }
-    for (const t of s.tasks) if (t.held?.manager === id) t.held.manager = LEAD;
+    for (const t of s.tasks) for (const held of [t.held, t.heldRun]) if (held?.manager === id) held.manager = LEAD;
+    for (const result of s.workResults ?? []) if (result.manager === id) result.manager = LEAD;
     for (const entry of (s.handed ?? []).filter((x) => x.manager === id)) {
       entry.manager = LEAD;
       const lead = s.handed.find((x) => x !== entry && x.issue === entry.issue && (x.manager ?? LEAD) === LEAD);
@@ -1741,11 +1742,12 @@ function updateIssueNeeds(issue) {
   issue.needs = Boolean(issue.asks || issue.ready || openCards(issue.thread).length);
 }
 const changeHome = (fn) => withLock("", () => {
-  const state = loadHome(), result = fn(state), tmp = `${homeFile()}.${process.pid}`;
+  const state = loadHome(), before = state.issues.map((i) => ({ id: i.id, status: i.status, hold: i.hold }));
+  const result = fn(state), tmp = `${homeFile()}.${process.pid}`;
   for (const issue of state.issues) updateIssueNeeds(issue);
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
   fs.renameSync(tmp, homeFile());
-  dropClosedHeld(state);
+  dropClosedHeld(before, state.issues);
   return result;
 }, "home.lock");
 // News for Jiyu waits in the state until Jiyu's turn ends, so it never lands in the middle of a
@@ -3090,7 +3092,11 @@ function finishTask(project, id, notes, ended = "merged") {
   kill(task.terminal);
   kill(task.reviewer);
   const removed = exec("git", ["-C", homeOf(state, task.repo).repo, "worktree", "remove", worktree(project, id)]);
-  mutate(project, (s) => Object.assign(taskOf(s, id), { status: "done", ended, terminal: null, reviewer: null, notes: notes ?? task.notes }));
+  mutate(project, (s) => {
+    const t = taskOf(s, id);
+    delete t.held;
+    Object.assign(t, { status: "done", ended, terminal: null, reviewer: null, notes: notes ?? task.notes });
+  });
   dropPrivate(project, id);
   if (removed.code !== 0) say(`Kept the worktree: ${removed.err}`);
 }
@@ -3394,9 +3400,13 @@ const NEXT = {
 };
 
 const heldCommands = () => config.work ? projects().flatMap((project) => load(project).tasks.filter((t) => t.held).map((task) => ({ project, task }))) : [];
-function dropClosedHeld(home) {
+function dropClosedHeld(before, issues) {
   if (!config.work) return;
-  const closed = new Set(home.issues.filter((i) => i.hold || ["complete", "archived"].includes(i.status)).map((i) => String(i.id)));
+  const closed = new Set(issues.filter((i) => {
+    const old = before.find((x) => x.id === i.id);
+    return (i.hold && !old?.hold) || (["complete", "archived"].includes(i.status) && old?.status !== i.status);
+  }).map((i) => String(i.id)));
+  if (!closed.size) return;
   for (const project of projects()) {
     if (!load(project).tasks.some((t) => t.held && closed.has(String(t.issue)))) continue;
     mutate(project, (s) => { for (const t of s.tasks) if (closed.has(String(t.issue))) delete t.held; });
@@ -3404,12 +3414,11 @@ function dropClosedHeld(home) {
 }
 export function passHeld() {
   if (!config.work) return false;
-  dropClosedHeld(loadHome());
   for (const project of projects()) {
     if (!load(project).tasks.some((t) => t.heldRun && !running(t.heldRun.pid))) continue;
     mutate(project, (s) => {
       for (const t of s.tasks) if (t.heldRun && !running(t.heldRun.pid)) {
-        (s.workResults ??= []).push(`${t.id}: ${t.heldRun.command} may not have started; delivery stopped after claiming it. Check status before starting it again.`);
+        (s.workResults ??= []).push({ manager: t.heldRun.manager ?? LEAD, text: `${t.id}: ${t.heldRun.command} may not have started; delivery stopped after claiming it. Check status before starting it again.` });
         delete t.heldRun;
       }
     });
@@ -3418,12 +3427,14 @@ export function passHeld() {
   const live = waiting.length ? liveTerminals() : null;
   for (const { project, task } of waiting) {
     if (held(project)) continue;
+    const state = load(project), waiting = taskOf(state, task.id).held;
+    if (!waiting || !live.has(managerRef(state, waiting.manager).terminal)) continue;
     const claim = withLock(project, () => {
       const s = load(project);
       const t = taskOf(s, task.id), h = t.held;
       if (!h || t.heldRun || held(project) || (s.workRelease && s.workRelease !== process.pid && running(s.workRelease))) return null;
       const terminal = managerRef(s, h.manager).terminal;
-      if (!live.has(terminal)) return null;
+      if (!liveTerminals().has(terminal)) return null;
       return updateState(project, (state) => {
         const current = taskOf(state, task.id);
         delete current.held;
@@ -3438,17 +3449,20 @@ export function passHeld() {
       encoding: "utf8", env: { ...process.env, FACTORY_PROJECT: project, HC_TERMINAL_ID: claim.terminal }, maxBuffer: 4 << 20,
     });
     mutate(project, (s) => {
-      delete taskOf(s, task.id).heldRun;
-      (s.workResults ??= []).push(`${task.id}: ${claim.command} ${result.status === 0 ? "started" : "refused"}: ${(result.stderr || result.stdout || result.error?.message || `exit ${result.status}`).trim()}`);
+      const t = taskOf(s, task.id), manager = t.heldRun.manager ?? LEAD;
+      delete t.heldRun;
+      (s.workResults ??= []).push({ manager, text: `${task.id}: ${claim.command} ${result.status === 0 ? "started" : "refused"}: ${(result.stderr || result.stdout || result.error?.message || `exit ${result.status}`).trim()}` });
     });
   }
   for (const project of projects()) {
-    if (!load(project).workResults?.length) continue;
-    post(project, LEAD, (s) => {
-      if (!s.workResults?.length || (s.workRelease && s.workRelease !== process.pid && running(s.workRelease))) return null;
-      const text = `Work hours released held commands:\n${s.workResults.join("\n")}`;
-      delete s.workResults;
-      delete s.workRelease;
+    const managers = new Set((load(project).workResults ?? []).map((r) => r.manager ?? LEAD));
+    for (const manager of managers) post(project, manager, (s) => {
+      if (s.workRelease && s.workRelease !== process.pid && running(s.workRelease)) return null;
+      const results = (s.workResults ?? []).filter((r) => (r.manager ?? LEAD) === manager);
+      if (!results.length) return null;
+      const text = `Work hours released held commands:\n${results.map((r) => r.text ?? r).join("\n")}`;
+      s.workResults = s.workResults.filter((r) => (r.manager ?? LEAD) !== manager);
+      if (!s.workResults.length) { delete s.workResults; delete s.workRelease; }
       return { from: SELF, text };
     });
   }
@@ -3460,8 +3474,11 @@ for (const command of ["start", "submit", "review", "rework", "sync"]) {
   commands[command] = (args) => {
     if (!config.work) return run(args);
     const project = currentProject(args.values.project);
-    if (!held(project)) return run(args);
     const state = load(project), task = taskOf(state, args.positionals[0]);
+    if (!held(project)) {
+      if (task.held) mutate(project, (s) => { delete taskOf(s, task.id).held; });
+      return run(args);
+    }
     if (command === "start") {
       const live = liveTerminals();
       const cut = !args.rework && !task.launching && cutOff(project, task, "terminal", live, false);
