@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
-import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, terminals, theme, watchFolder, window } from "herdr";
+import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, settings, terminals, theme, watchFolder, window } from "herdr";
 import { showAgent } from "./where.js";
 import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
 
@@ -14,8 +14,9 @@ const FOLDED = "factory.home.folded";
 const DAY = 86400000;
 const HOUR = 3600000;
 const LEAD = "manager";
-// How a new message comes in: its room opens as it fades in. HOLD is how long after its height was last reported a
-// row is still held at that height. OVERDUE is for one never reported: with the 100 ms tick, in place by 300 ms.
+// How a new message and the typing dots come in: their room opens as they fade in. HOLD is how long after a change of
+// height a box is still counted as on its way. OVERDUE is for a row whose height is never reported: with the 100 ms
+// tick, in place by 300 ms.
 const ARRIVE = { duration: 260, easing: "ease-out" }, HOLD = 300, OVERDUE = 200;
 const GAP = 3; // between a conversation's rows
 const DOTS = 6 + 34 + GAP; // the room the typing dots' row takes
@@ -325,64 +326,95 @@ export default class FactoryHome extends View {
     return this.hasCenter() && this.pane()?.tab === focused()?.tab && find(layout())?.active === "work";
   }
 
-  // The messages that came in while this conversation was in front of the person, each with how far it has come.
-  // What was there when it opened is simply there. Memory only, and never what a message says.
-  arrivals(messages, dots) {
+  // The messages that came in while this conversation was in front of the person, each with how far it has come,
+  // and the typing dots while they are there or closing. What was there when it opened is simply there. Memory only,
+  // and never what a message says.
+  arrivals(messages, on) {
     if (!this.onScreen()) { this.shownThread = null; return new Map(); }
-    if (this.shownThread?.generation !== this.threadGeneration) this.shownThread = { generation: this.threadGeneration, keys: null, pending: [], latest: 0, arrived: new Map(), dots: false };
-    const seen = this.shownThread, keys = messages.map(keyOf);
-    let room = seen.dots && !dots ? DOTS : 0; // what comes as the dots go opens from their room, so nothing drops
-    seen.dots = dots;
-    if (seen.keys) {
+    if (this.shownThread?.generation !== this.threadGeneration) this.shownThread = { generation: this.threadGeneration, keys: null, pending: [], latest: 0, arrived: new Map(), dots: null };
+    const seen = this.shownThread, keys = messages.map(keyOf), first = !seen.keys, came = [], now = Date.now();
+    if (!first) {
       let sent = seen.pending.filter((key) => !keys.includes(key)).length; // pending ones that are sent ones now
       messages.forEach((m, i) => {
         if (seen.keys.has(keys[i]) || m.at < seen.latest) return; // shown already, or an older one
         if (sent && m.by === "person" && !m.event && !m.pending) sent--;
         else {
-          seen.arrived.set(keys[i], { from: room, parts: {}, until: Date.now() + OVERDUE, there: false });
-          room = 0;
+          came.push({ from: 0, parts: {}, until: now + OVERDUE, there: false });
+          seen.arrived.set(keys[i], came.at(-1));
         }
       });
     }
     seen.keys = new Set([...(seen.keys ?? []), ...keys]);
     seen.pending = keys.filter((_key, i) => messages[i].pending);
     for (const m of messages) if (!m.pending) seen.latest = Math.max(seen.latest, m.at);
+    const dots = seen.dots; // until is 0 once they are at rest
+    if (on) {
+      if (!dots) seen.dots = { open: first, closing: false, until: first ? 0 : now + OVERDUE };
+      else if (dots.closing) Object.assign(dots, { open: true, closing: false, until: now + HOLD });
+    } else if (dots) {
+      // What comes as open dots go takes their room, so nothing drops. Else they close.
+      if (came.length && !dots.until) { came[0].from = DOTS; seen.dots = null; }
+      else if (!dots.closing) Object.assign(dots, { open: false, closing: true, until: now + HOLD });
+    }
     return seen.arrived;
   }
 
-  // The row's box opens to the row's height while the row fades in, so what is above glides up. The row lies in it,
-  // out of the flow, and reports that height. The box is pulled up over the list's gap and the row pushed down by as
-  // much, so a closed box takes no room. Once there, the box holds no height and the row's id path stays the same.
+  // A row's box. The end of the chat stays in view as it changes size.
+  followed(id, measured) {
+    return v_flex().id(id).w_full().on_size_change((size, cx) => { measured(size, cx); this.keepBottom(cx); });
+  }
+
+  // The box opens or closes to `height` by the native transition, so what is above glides. The row lies in it, out of
+  // the flow. The box is pulled up over the list's gap and the row pushed down by as much, so closed takes no room.
+  opening(box, content, height, shown) {
+    return box.relative().overflow_hidden().mt(-GAP).h(height).opacity(shown ? 1 : 0)
+      .transition("height", ARRIVE).transition("opacity", ARRIVE)
+      .child(content.absolute().top(0).left(0).pt(GAP));
+  }
+
+  // A new row opens to the height it reports. Once there, its box holds no height and its id path stays the same.
   arriving(row, id, glide, part, measured) {
-    const content = v_flex().id(`${id}-content`).w_full().child(row);
-    const box = v_flex().id(id).w_full().on_size_change((size, cx) => { measured(size, cx); this.keepBottom(cx); });
+    const box = this.followed(id, measured), content = v_flex().id(`${id}-content`).w_full().child(row);
     if (glide.there) return box.child(content);
     const held = glide.parts[part] ??= { from: glide.from, height: 0 };
     glide.from = 0;
-    return box.relative().overflow_hidden().mt(-GAP).h(held.height || held.from).opacity(held.height ? 1 : 0)
-      .transition("height", ARRIVE).transition("opacity", ARRIVE)
-      .child(content.absolute().top(0).left(0).pt(GAP).on_size_change(({ height }, cx) => {
-        if (!height || height === held.height) return;
-        held.height = height;
-        glide.until = Date.now() + HOLD;
-        cx.notify();
-      }));
+    return this.opening(box, content.on_size_change((size, cx) => {
+      const height = size.height / (settings().zoom || 1); // window px to the px h() takes
+      if (!height || height === held.height) return;
+      held.height = height;
+      glide.until = Date.now() + HOLD;
+      cx.notify();
+    }), held.height || held.from, Boolean(held.height));
   }
 
-  // Lets go of the rows that are there. Once the page is left, what came in is simply there on return, and a row
-  // still on its way is redrawn in place.
+  // The typing dots' box keeps their known height, so they can close as they opened. They open once laid out closed.
+  typing(row, id, dots, measured) {
+    const content = v_flex().id(`${id}-content`).w_full().child(row).on_size_change((_size, cx) => {
+      if (dots.open || dots.closing) return;
+      Object.assign(dots, { open: true, until: Date.now() + HOLD });
+      cx.notify();
+    });
+    return this.opening(this.followed(id, measured), content, dots.open ? DOTS : 0, dots.open);
+  }
+
+  // Lets go of what is there, and takes out dots that have closed. Once the page is left, what came in is simply
+  // there on return, and what is still on its way is redrawn in place.
   watchArrivals(cx) {
     const seen = this.shownThread;
     if (!seen) return;
-    const waiting = [...seen.arrived.values()].filter((glide) => !glide.there);
+    const waiting = [...seen.arrived.values()].filter((glide) => !glide.there), dots = seen.dots?.until ? seen.dots : null;
     if (!this.onScreen()) {
       this.shownThread = null;
-      if (waiting.length) cx.notify();
+      if (waiting.length || dots) cx.notify();
       return;
     }
-    const due = waiting.filter((glide) => Date.now() >= glide.until);
-    if (!due.length) return;
+    const now = Date.now(), due = waiting.filter((glide) => now >= glide.until), rested = dots && now >= dots.until;
+    if (!due.length && !rested) return;
     for (const glide of due) glide.there = true;
+    if (rested) {
+      if (dots.closing) seen.dots = null;
+      else Object.assign(dots, { open: true, until: 0 });
+    }
     cx.notify();
   }
 
@@ -1191,7 +1223,7 @@ export default class FactoryHome extends View {
     });
     const face = () => (privateChat ? svg("mods/factory-sidebar/life.svg").size(24).flex_none().text_color(t.muted) : x.manager ? div().size(24).flex_none().p(4).child(this.mark(t, x.project)) : this.face(t)), side = (m) => (m && !m.event ? m.by : null);
     const middle = () => h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted);
-    const on = this.isOn(x), rows = [], messageRows = new Map(), arrived = this.arrivals(all, on);
+    const on = this.isOn(x), rows = [], messageRows = new Map(), arrived = this.arrivals(all, on), dots = this.shownThread?.dots;
     const put = (m, row, part = "") => {
       const key = keyOf(m), glide = arrived.get(key);
       if (glide) boxes.add(row = this.arriving(row, `home-arrival-${this.threadGeneration}-${key}${part}`, glide, part, measured));
@@ -1234,19 +1266,23 @@ export default class FactoryHome extends View {
         : h_flex().w_full().mt(first ? 6 : 0).gap(8).items_end().child(last ? face() : div().w(24).flex_none()).child(content))
         .id(id).on_hover((over, cx) => { this.hoveredMessage = over ? id : this.hoveredMessage === id ? null : this.hoveredMessage; cx.notify(); }));
     });
-    if (on) rows.push(h_flex().w_full().mt(6).gap(8).items_end().child(face())
-      .child(h_flex().h(34).px(13).gap(4).items_center().rounded(17).border_1().border_color(t.border).text_size(16).text_color(t.muted)
-        .children([0, 1, 2].map((i) => div().w(7).flex_none().frames([0, 1, 2, 3].map((n) => (n === i ? "•" : "·")), 260)))));
+    if (on || dots) {
+      let row = h_flex().w_full().mt(6).gap(8).items_end().child(face())
+        .child(h_flex().h(34).px(13).gap(4).items_center().rounded(17).border_1().border_color(t.border).text_size(16).text_color(t.muted)
+          .children([0, 1, 2].map((i) => div().w(7).flex_none().frames([0, 1, 2, 3].map((n) => (n === i ? "•" : "·")), 260))));
+      if (dots) boxes.add(row = this.typing(row, `home-dots-${x.id}-${this.threadGeneration}`, dots, measured));
+      rows.push(row);
+    }
     return rows;
   }
 
   conversation(t, x) {
-    const generation = this.threadGeneration, boxes = new Set(); // of rows that came in
+    const generation = this.threadGeneration, boxes = new Set(); // of rows that came in, and the dots
     const measured = (_size, cx) => this.threadLayout(x.id, generation, rows.length, cx);
     const rows = this.conversationRows(t, x, measured, boxes);
     return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(GAP).opacity(this.threadReady ? 1 : 0).overflow_y_scroll().track_scroll(this.thread)
       .on_size_change(measured).on_scroll_wheel((_e, cx) => this.scrollThread(cx))
-      // A box of a new row is never put in the tail's: its path must not change as rows follow it or go.
+      // An opening box is never put in the tail's: its path must not change as rows follow it or go.
       .children(rows.map((row, i) => i === rows.length - 1 && !boxes.has(row)
         ? div().id(`home-tail-${x.id}-${generation}-${rows.length}`).w_full().flex_none().on_size_change(measured).child(row)
         : row.flex_none()))
