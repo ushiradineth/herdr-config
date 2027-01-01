@@ -83,6 +83,7 @@ Approvals each get their own question with `approval: true`, naming the action a
 supplies yes and no without a suggestion; never answer a card yourself.
 
 A typed message leaves your question card open; if it settles it, use `factory withdraw <card>` with that card's id or a unique prefix of at least 8 characters. Only an answer in the card is a yes to its approval.
+Send a new card only when you have no unanswered card Shu can answer; combine questions after withdrawing the old card, or wait for the answer.
 
 ## Reports and lessons
 

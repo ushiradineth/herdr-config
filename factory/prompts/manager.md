@@ -151,6 +151,7 @@ supplies yes and no, with no suggestion. Keep other tasks moving first. Decide t
 lasting decisions in the README through a task. Clear a settled question with `factory answer`.
 
 A typed message leaves your question card open; if it settles it, use `factory withdraw <card>` with that card's id or a unique prefix of at least 8 characters. Only an answer in the card is a yes to its approval.
+Send a new card only when you have no unanswered card the person can answer; combine questions after withdrawing the old card, or wait for the answer.
 
 If an agent is blocked on a permission prompt, don't approve it. Stop it and restate the task so
 it isn't needed, or ask the person.
