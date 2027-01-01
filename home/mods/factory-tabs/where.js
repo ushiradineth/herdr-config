@@ -8,6 +8,7 @@
 import { checking, focused, layout, panes, run, spaces, terminals, shared, setShared } from 'herdr'
 
 const VIEW = 'factory.view' // { tab, terminal, name, cwd }
+const FRONT = 'factory.view.front'
 const machineOf = (address) => (address?.includes('/') ? address.split('/')[0] : null)
 const nameOf = (t) => t?.name || t?.program?.name || t?.address
 const activeTab = () => focused()?.tab ?? spaces().find((s) => s.active)?.tabs.find((x) => x.active)?.id ?? null
@@ -79,7 +80,15 @@ function remember(entry, home = homePane()?.pane) {
 
 function homePane() {
   const mine = panes().filter((p) => p.tab === activeTab()), pane = mine.find((p) => p.mod === 'factory-home')
-  return centerShows() === 'work' && (pane?.zoomed || mine.length === 1) ? pane : null
+  return pane?.zoomed || mine.length === 1 ? pane : null
+}
+
+function frontOf(pane, id = shared('factory.home.view')?.id ?? null) {
+  return pane ? { pane: pane.pane, tab: pane.tab, id, session: shared('factory.home.session') } : null
+}
+
+function noteFront(front) {
+  if (JSON.stringify(front) !== JSON.stringify(shared(FRONT))) setShared(FRONT, front)
 }
 
 /** Opening a chat seeds its folder once; later view/terminal/peek actions can replace it. */
@@ -88,6 +97,7 @@ export function chatFolder(id, tab) {
   const terminal = terminals().find((t) => t.state === 'live' && managerOf(t.address)?.chat === id)
   const manager = terminal ? managerOf(terminal.address) : known?.[1]
   const pane = panes().find((p) => p.tab === tab && p.mod === 'factory-home')
+  noteFront(frontOf(pane, id))
   remember(manager ? { tab, terminal: terminal?.address ?? known[0], name: manager.name, cwd: terminal?.cwd ?? manager.cwd } : null, pane?.pane)
 }
 
@@ -100,6 +110,12 @@ export function track() {
     remember(null)
     kept = null
   }
+  const front = frontOf(homePane())
+  if (JSON.stringify(front) !== JSON.stringify(shared(FRONT))) {
+    if (front) chatFolder(front.id, front.tab)
+    else noteFront(null)
+    kept = shared(VIEW)
+  }
   const sub = f.pane === null && terminals().find((x) => x.address === f.terminal && x.parent)
   if (sub) {
     if (kept?.terminal !== sub.address || kept.tab !== f.tab) remember({ tab: f.tab, terminal: sub.address, name: nameOf(sub), parent: sub.parent, cwd: sub.cwd })
@@ -108,6 +124,7 @@ export function track() {
 
 /** Shows a workspace in the Files or Changes panel. */
 export function view({ terminal = null, parent = null, name, cwd }, child = 'changes') {
+  track()
   remember({ tab: activeTab(), terminal, parent, name, cwd })
   run('layout.select', { stack: 'panel-body', child })
   run('layout.show', { id: 'panel' })
