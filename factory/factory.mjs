@@ -1711,7 +1711,10 @@ function sendNews(terminal, person = true) {
 // One process carries everything that waits, for Jiyu and for every manager.
 function deliver(now) {
   const lock = `${STATE}-deliver.lock`, up = jiyuTerminal();
-  if (now && up) sendNews(up, RESTING.has(wordOf(liveTerminals().get(up))));
+  if (now && up) {
+    const terminal = terminalDetails(up, liveTerminals().get(up)), word = wordOf(terminal);
+    if (readyForMail(terminal) || word) sendNews(up, readyForMail(terminal));
+  }
   let pid = 0;
   try { pid = Number(fs.readFileSync(lock, "utf8")); } catch {}
   // One waits already, for all news. By name: after a crash the number may belong to another program.
@@ -1736,7 +1739,7 @@ function carry(clocks = new Map()) {
   if (fs.existsSync(RING)) {
     fs.rmSync(RING, { force: true });
     const terminal = hasMail() ? jiyuTerminal() : null;
-    if (terminal && RESTING.has(wordOf(liveTerminals().get(terminal)))) sendNews(terminal);
+    if (terminal && readyForMail(terminalDetails(terminal, liveTerminals().get(terminal)))) sendNews(terminal);
     if (hasMail()) {
       ring();
       waits ||= Boolean(jiyuTerminal()); // else: told when Jiyu starts
@@ -1842,6 +1845,15 @@ const starting = (terminal) => {
   const age = Date.now() - Number(terminal.created_ms);
   return !(runningAgent && Number.isFinite(age) && age >= 120_000);
 };
+function terminalDetails(id, terminal) {
+  if (!terminal || wordOf(terminal)) return terminal;
+  try {
+    const details = exec("hc", ["get", "--json", id], { timeout: 1000 });
+    if (details.code === 0) return { ...terminal, ...JSON.parse(details.out) };
+  } catch {}
+  return terminal;
+}
+const readyForMail = (terminal) => RESTING.has(wordOf(terminal)) || (!wordOf(terminal) && !starting(terminal));
 // Types a manager's oldest message. It leaves the state only once hc took it.
 function sendMail(project, id, live) {
   const stored = () => managerRef(load(project), id);
@@ -1852,14 +1864,8 @@ function sendMail(project, id, live) {
     const manager = stored(), message = manager.mail?.[0]; // read again: another may have just typed it
     if (!message) return "none";
     if (!wasSent(project, id, message)) {
-      let terminal = live.get(manager.terminal);
+      const terminal = terminalDetails(manager.terminal, live.get(manager.terminal));
       if (!terminal) return "gone";
-      if (!wordOf(terminal)) {
-        try {
-          const details = exec("hc", ["get", "--json", manager.terminal], { timeout: 1000 });
-          if (details.code === 0) terminal = { ...terminal, ...JSON.parse(details.out) };
-        } catch {}
-      }
       if (starting(terminal) || wordOf(terminal) === "blocked") return "waits";
       if (!typeInto(manager.terminal, typed(message))) return "waits";
       fs.writeFileSync(sentFile(project, id), message.id);
@@ -2382,8 +2388,9 @@ function lookupCaller(until) {
   for (let pid = process.pid; rows.has(pid) && !chain.has(pid); pid = rows.get(pid).parent) chain.add(pid);
   const inCore = [...chain].some((pid) => /(?:^|\/)herdr-core$/.test(rows.get(pid).command));
   const agentBetween = (terminalPid) => {
-    for (let pid = process.pid; pid !== terminalPid && rows.has(pid); pid = rows.get(pid).parent) {
+    for (let pid = process.pid; rows.has(pid); pid = rows.get(pid).parent) {
       if (["claude", "codex", "opencode", "pi"].includes(path.basename(rows.get(pid).command))) return true;
+      if (pid === terminalPid) return false;
     }
     return false;
   };
