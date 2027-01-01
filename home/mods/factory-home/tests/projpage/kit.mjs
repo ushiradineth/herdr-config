@@ -23,7 +23,8 @@ export function el(type, arg) {
 export class View {}
 export const div = () => el("div");
 export const image = (p) => el("image", p);
-export const svg = (p) => el("svg", p);
+// The real app resolves an asset path from the config root; a ".." segment is not a path it can read.
+export const svg = (p) => { if (String(p).includes("..")) throw new Error(`svg(${p}) refuses ..`); return el("svg", p); };
 export const v_flex = () => el("v_flex");
 export const h_flex = () => el("h_flex");
 export const Textarea = { new: (input) => el("textarea", input) };

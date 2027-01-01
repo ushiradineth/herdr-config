@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { world, settle, command, click, byId, find, texts, ROOT } from './world.mjs';
+import { NODE } from './kit.mjs';
 const { showAgent, chatInFront } = await import(`${ROOT}/factory-home/where.js`);
 const W = await world();
 const { theme } = await import('herdr');
@@ -606,7 +607,14 @@ report('edge case: stopped lead without a source pane still has a project chat a
   assert.ok(!byId(W.drawn(() => W.dashboard.render(W.dashboard.cx)), 'home-thread-shop/manager'));
   assert.equal(W.board.follow, true);
   assert.ok(!byId(W.boardTree, 'send'), 'the follow board drew the message row');
+  // The conversation surface fills its column: the message box gets the whole width, as on Home.
+  const surface = W.chatTree[NODE];
+  assert.equal(surface.type, 'h_flex');
+  assert.ok(surface.styles.some(([name]) => name === 'size_full'), 'conversation root is not full size');
+  const column = surface.children[0][NODE];
+  assert.ok(column.styles.some(([name]) => name === 'flex_1') && column.styles.some(([name, [px]]) => name === 'min_w' && px === 0));
   console.log('PASS parts: header, conversation, dashboard and follow board draw from their layout props');
+  console.log('PASS conversation surface: root fills the column, message box gets its width');
 
   const shows = (id, mode) => {
     const project = id.split('/')[0];

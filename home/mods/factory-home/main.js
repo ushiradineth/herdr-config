@@ -1402,7 +1402,7 @@ export default class FactoryHome extends View {
     return h_flex().id(id).h(28).px(icon ? 0 : 12).when(Boolean(icon), (el) => el.w(30)).flex_none().items_center().justify_center().rounded(7).border_1().text_size(12)
       .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : lit ? t.accent : t.foreground)
       .when(Boolean(off || icon), (el) => el.tooltip(off ? `${text}: ${off[0].toLowerCase()}${off.slice(1)}` : text))
-      .when(idle, (el) => el.opacity(0.5)).when(!idle, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => onClick(cx))).child(icon ? svg(`mods/factory-home/${icon}.svg`).size(14) : text);
+      .when(idle, (el) => el.opacity(0.5)).when(!idle, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => onClick(cx))).child(icon ? svg(icon.includes("/") ? icon : `mods/factory-home/${icon}.svg`).size(14) : text);
   }
 
   textarea(t, input) {
@@ -1615,7 +1615,7 @@ export default class FactoryHome extends View {
             if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
             if (live && !life) showAgent(terminal, { terminal: true });
             else if (live) this.navigate({ terminal }, cx);
-          }, { icon: code ? "../factory-changes/icons/message-square" : "terminal" })));
+          }, { icon: code ? "mods/factory-changes/icons/message-square.svg" : "terminal" })));
   }
 
   managerChat(t, x) {
@@ -1744,8 +1744,9 @@ export default class FactoryHome extends View {
     }
     if (this.surface.conversation) {
       const x = this.page && this.projects && shared("factory.project")?.chat === this.open && this.shown();
-      if (!x || !this.replies.has(x.id)) return div();
-      return this.previews.has(this.full) ? this.fullPicture(t, true) : this.managerChat(t, x);
+      if (!x || !this.replies.has(x.id)) return div().size_full();
+      if (this.previews.has(this.full)) return this.fullPicture(t, true);
+      return h_flex().size_full().min_h(0).items_start().bg(t.background).text_color(t.foreground).child(this.managerChat(t, x));
     }
     const center = this.hasCenter();
     const open = this.page && this.projects && center ? this.shown() : null;
