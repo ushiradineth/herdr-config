@@ -368,3 +368,95 @@ report('edge case: stopped lead without a source pane still has a project chat a
   console.log('PASS navigation: Home and worker entry from viewer choose their requested surface');
 
 }
+
+// Picture and palette review regressions use the real renderers and paste path.
+{
+  const { walk } = await import('./world.mjs');
+  const Palette = (await import(`${ROOT}/factory-palette/main.js`)).default;
+  const W = await world();
+  const open = async () => { await command('project/shop/manager'); await settle(); };
+  const path = '/scratch/home/.local/state/factory/images/123.png';
+  await open();
+  const board = W.board, right = structuredClone(find(W.layout,'project-right'));
+  W.data.projects.find(p => p.project === 'shop').chat.push({manager:'manager',by:'manager',at:60,text:path});
+  W.conversation.reload(W.conversation.cx); W.home.reload(W.home.cx); await settle();
+  await W.turn(() => { for (const view of [W.conversation,W.home]) view.previews.set(path,{file:'pictures/shop.png',w:800,h:600}); });
+  let pictureId;
+  walk(W.chatTree,n => { if (n.id?.startsWith('home-pill-shop/manager-')) pictureId = n.id; });
+  const picture = byId(W.chatTree,pictureId);
+  assert.ok(picture?.handlers.on_click,`message picture ${pictureId}`);
+  await W.turn(() => picture.handlers.on_click({},W.conversation.cx));
+  assert.ok(byId(W.chatTree,'home-full'),'project chat displays the enlarged picture');
+  assert.equal(W.board,board); assert.deepEqual(find(W.layout,'project-right'),right);
+  await W.turn(() => byId(W.chatTree,'home-full').handlers.on_click({},W.conversation.cx));
+  assert.ok(!byId(W.chatTree,'home-full'));
+  await W.turn(() => byId(W.chatTree,pictureId).handlers.on_click({},W.conversation.cx));
+  await command('close'); await settle(150);
+  assert.equal(W.conversation.full,null); assert.ok(!byId(W.chatTree,'home-full'));
+  assert.equal(find(W.layout,'project-mode').active,'project-chat');
+  assert.equal(W.stack,'project'); assert.equal(W.board,board); assert.deepEqual(find(W.layout,'project-right'),right);
+  await W.turn(() => byId(W.chatTree,pictureId).handlers.on_click({},W.conversation.cx));
+  await command('project/blog/manager'); await settle();
+  assert.equal(W.conversation.full,null); assert.ok(byId(W.chatTree,'home-thread-blog/manager'));
+  await open();
+  console.log('PASS picture preview: project message opens, click/Cmd-W close it, board stays fixed');
+
+  // A clipboard write stays pending through several of the other copy's sync ticks.
+  W.data.projects.find(p => p.project === 'shop').chat.push({manager:'manager',by:'manager',at:61,text:'',card:'picture-card',questions:[{id:'detail',question:'Which picture?'}]});
+  W.conversation.reload(W.conversation.cx); W.home.reload(W.home.cx); await settle();
+  const exec = W.exec;
+  let finish, savingPath;
+  W.exec = (cmd,args,opts) => {
+    if (cmd === '/bin/sh' && args[1].includes('osascript')) {
+      savingPath = args[4];
+      return new Promise(resolve => { finish = () => { W.files.set(savingPath,'picture'); resolve({code:0,stdout:savingPath,stderr:''}); }; });
+    }
+    if (cmd === '/bin/sh' && args[1].includes('pixelWidth')) {
+      W.calls.push([cmd,args]);
+      const made = [];
+      for (let i = 4; i < args.length; i += 2) if (W.files.has(args[i+1])) made.push(`${args[i]} 800 600`);
+      return Promise.resolve({code:0,stdout:made.join('\n'),stderr:''});
+    }
+    if (cmd === '/bin/test') {
+      W.calls.push([cmd,args]);
+      return Promise.resolve({code:W.files.has(args[1]) ? 0 : 1,stdout:'',stderr:''});
+    }
+    return exec(cmd,args,opts);
+  };
+  for (const card of [false,true]) for (const [from,to] of [[W.conversation,W.home],[W.home,W.conversation]]) {
+    const source = card ? from.cards.get('picture-card').inputs[0] : from.replies.get('shop/manager');
+    const target = card ? to.cards.get('picture-card').inputs[0] : to.replies.get('shop/manager');
+    await W.turn(() => { source.set_value('shop '); source.changed(from.cx); });
+    await settle(150);
+    await W.turn(() => source.handlers.paste_other({},from.cx));
+    assert.ok(finish); assert.equal(source.value(),'shop [Image]');
+    await settle(500);
+    await W.turn(() => { from.preview(from.cx); to.preview(to.cx); });
+    assert.ok(!W.files.has(savingPath));
+    assert.ok(!W.calls.some(([cmd,args]) => cmd === '/bin/test' && args[1] === savingPath),'lookup waits for the clipboard write');
+    assert.ok(!from.previews.has(savingPath)); assert.ok(!to.previews.has(savingPath));
+    await W.turn(() => finish()); await settle(300);
+    assert.equal(source.value(),'shop [Image]'); assert.equal(target.value(),'shop [Image]');
+    for (const input of [source,target]) {
+      assert.equal(input.tokens().length,1); assert.equal(input.tokens()[0].token.id,savingPath);
+    }
+    assert.ok(from.previews.has(savingPath)); assert.ok(to.previews.has(savingPath));
+    const saved = card ? JSON.parse(from.drafts['card/picture-card']).answers.detail.text : from.drafts['shop/manager'];
+    assert.equal(saved,`shop ${savingPath}`);
+    assert.ok(!saved.includes('[Image]'));
+  }
+  W.exec = exec;
+  console.log('PASS picture drafts: slow save becomes tokens on both surfaces, messages/cards in both directions');
+
+  const palette = new Palette(); palette.input = {value:() => ''};
+  await W.turn(() => palette.go(palette.items().find(x => x.id === 'project-sp-shop'))); await settle();
+  assert.equal(W.stack,'project'); assert.equal(find(W.layout,'project-mode').active,'project-chat');
+  assert.equal(JSON.parse(W.shared.get('factory.project')).chat,'shop/manager');
+  W.tabs.other = {space:'sp-other',panes:[{pane:'O',terminal:'shell'}],focus:'O',zoomed:null};
+  W.tabIn['sp-other'] = 'other';
+  await W.turn(() => palette.go(palette.items().find(x => x.id === 'project-sp-other'))); await settle();
+  assert.equal(W.active.space,'sp-other'); assert.equal(W.stack,'work');
+  await W.turn(() => palette.go(palette.items().find(x => x.id === 'project-sp-jiyu'))); await settle();
+  assert.equal(W.active.space,'sp-jiyu'); assert.equal(W.stack,'work');
+  console.log('PASS palette: project names open project chat, ordinary spaces keep existing routing');
+}

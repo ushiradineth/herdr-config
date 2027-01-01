@@ -34,3 +34,5 @@ export const updates = () => ({});
 export const settings = () => ({});
 export const closeOverlay = () => {};
 export const setBadge = () => {};
+
+export const keys = () => [];

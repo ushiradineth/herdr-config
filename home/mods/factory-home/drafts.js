@@ -2,7 +2,7 @@ import { appHome, readTextFile, exec } from "herdr";
 
 const file = () => `${appHome()}/data/factory-home/drafts.json`;
 const write = 'umask 077; mkdir -p "${1%/*}" || exit; tmp=$(mktemp "${1%/*}/drafts.XXXXXX") || exit; printf %s "$2" > "$tmp" && mv "$tmp" "$1"';
-export const drafts = { texts: {}, edited: new Set(), ready: false, error: "", loading: null, saving: null };
+export const drafts = { texts: {}, pictures: new Map(), edited: new Set(), ready: false, error: "", loading: null, saving: null };
 
 export function loadDrafts() {
   return drafts.loading ??= (async () => {

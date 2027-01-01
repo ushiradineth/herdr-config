@@ -30,11 +30,23 @@ export const ScrollHandle = { new: () => {
   return h;
 } };
 export const TextareaState = { new: ({ placeholder } = {}) => {
-  let value = "";
+  let value = "", tokens = [], selection = {start:0,end:0};
   const handlers = {};
+  const snapshot = () => structuredClone(tokens);
+  const replace = text => {
+    const {start,end} = selection, delta = text.length - (end - start);
+    tokens = tokens.filter(t => t.range.end <= start || t.range.start >= end).map(t => t.range.start >= end ? {...t,range:{start:t.range.start + delta,end:t.range.end + delta}} : t);
+    value = value.slice(0,start) + text + value.slice(end);
+    selection = {start:start + text.length,end:start + text.length};
+  };
   return {
-    placeholder, handlers, set_auto_grow() {}, set_value(v) { value = v; }, value: () => value, content: () => ({ text: value, tokens: [] }), tokens: () => [],
-    on(name, fn) { handlers[name] = fn; }, focus() { globalThis.W.keyboard = this; }, selected_range: () => ({ start: value.length, end: value.length }), set_selected_range() {}, replace() {}, release() {},
+    placeholder, handlers, set_auto_grow() {},
+    set_value(v) { value = v; tokens = []; selection = {start:v.length,end:v.length}; },
+    value: () => value, content: () => ({text:value,tokens:snapshot()}), tokens: snapshot,
+    on(name, fn) { handlers[name] = fn; }, focus() { globalThis.W.keyboard = this; },
+    selected_range: () => ({...selection}), set_selected_range(r) { selection = {...r}; }, replace,
+    replace_with_token(token) { const start = selection.start; replace(token.text); tokens.push({token:{...token},range:{start,end:start + token.text.length}}); tokens.sort((a,b) => a.range.start - b.range.start); },
+    release() {},
   };
 } };
 

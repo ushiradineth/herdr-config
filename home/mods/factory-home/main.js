@@ -153,7 +153,6 @@ export default class FactoryHome extends View {
     this.previews = new Map(); // picture → { file, w, h }, its small copy
     this.looked = new Map(); // a path as pasted → the picture there, or null
     this.lookups = new Set(); // those and pastes still running; a failed paste gives its box
-    this.saving = new Set(); // pasted pictures not yet written
     this.full = null; // the picture shown large over the page
     this.previewed = null; // the paths it last ran for; none yet, so the first run clears old copies // the pictures those were made for
     this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text], cx);
@@ -228,15 +227,19 @@ export default class FactoryHome extends View {
       c.inputs.forEach((input, i) => input.set_value(c.answers[c.message.questions[i].id]?.text ?? ""));
       c.saved = saved;
       c.motion = null;
+      for (const input of c.inputs) this.findPaths(input, cx);
       changed = true;
     }
     if (changed) cx.notify();
   }
 
   takeConversation(cx) {
+    const request = shared("factory.home.chat");
+    if (request?.project && request.close) { setShared("factory.home.chat", null); this.full = null; cx.notify(); }
     const id = shared("factory.project")?.chat;
     if (!id || !this.page || !this.projects) return;
     if (id !== this.open) {
+      this.full = null;
       this.open = id;
       this.beginThread(cx);
       this.prepareAnswers(cx);
@@ -676,7 +679,9 @@ export default class FactoryHome extends View {
     let done;
     const pasting = new Promise((resolve) => { done = resolve; });
     this.lookups.add(pasting);
-    this.saving.add(file);
+    const saving = exec("/bin/sh", ["-c", 'umask 077; mkdir -p "$1" && osascript -l JavaScript -e "$3" "$2" || { rm -f "$2"; exit 1; }', "sh", folder, file, SAVE_PICTURE])
+      .finally(() => drafts.pictures.delete(file));
+    drafts.pictures.set(file, saving);
     this.error = "";
     input.set_selected_range({ start: end, end });
     input.replace_with_token({ id: file, text: MARKER });
@@ -684,12 +689,11 @@ export default class FactoryHome extends View {
     cx.spawn(async (cx) => {
       let paths = [], error;
       try {
-        const r = await exec("/bin/sh", ["-c", 'umask 077; mkdir -p "$1" && osascript -l JavaScript -e "$3" "$2" || { rm -f "$2"; exit 1; }', "sh", folder, file, SAVE_PICTURE]);
+        const r = await saving;
         if (r.code === 0) paths = r.stdout.split("\n").filter(Boolean);
         if (!paths.length) error = r.code === 0 ? "There is no picture to paste." : "Couldn't save the picture.";
       } catch (e) { error = String(e?.message ?? e); }
       if (error) this.error = error;
-      this.saving.delete(file);
       const held = !this.closed && input.tokens().find(({ token }) => token.id === file); // unless the person took it out
       if (held) {
         const over = !error && input.value().slice(0, held.range.start).endsWith(selected) ? selected.length : 0;
@@ -722,7 +726,9 @@ export default class FactoryHome extends View {
       if (typeof known === "string") { this.swap(input, raw, cx); continue; }
       if (!known) {
         const path = found.replace(/^~/, home()).replace(/\\(.)/g, "$1");
-        known = exec("/bin/test", ["-f", path]).then((r) => (r.code === 0 ? path : null), () => null); // else it stays text
+        // Another copy may have put this draft here before its clipboard file was written.
+        known = Promise.resolve(drafts.pictures.get(path)).then(() => exec("/bin/test", ["-f", path]))
+          .then((r) => (r.code === 0 ? path : null), () => null); // else it stays text
         this.looked.set(raw, known);
       }
       let done;
@@ -756,7 +762,7 @@ export default class FactoryHome extends View {
     const messages = [...this.list().flatMap((x) => [x, ...x.thread]), ...(this.page.chat ?? []), ...this.projects.flatMap((p) => p.chat ?? [])];
     const inputs = [...this.replies.values(), this.newIssue, ...[...this.cards.values()].flatMap((c) => c.inputs)];
     const paths = [...new Set(messages.flatMap((m) => [m.text, ...Object.values(m.answers ?? {}).map((a) => a.text)].flatMap(picturesIn))
-      .concat(Object.values(this.drafts).flatMap(picturesIn), inputs.flatMap((input) => input.tokens().map(({ token }) => token.id)).filter((path) => !this.saving.has(path))))];
+      .concat(Object.values(this.drafts).flatMap(picturesIn), inputs.flatMap((input) => input.tokens().map(({ token }) => token.id))))].filter((path) => !drafts.pictures.has(path));
     if (paths.join("\n") === this.previewed) return;
     this.previewing = true;
     cx.spawn(async (cx) => {
@@ -796,6 +802,11 @@ export default class FactoryHome extends View {
   enlarge(path, cx) {
     this.full = this.previews.has(path) ? path : null;
     cx.notify();
+  }
+
+  fullPicture(t, wide) {
+    return h_flex().id("home-full").size_full().p(24).items_center().justify_center().bg(t.background).cursor_pointer()
+      .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, wide ? 1500 : 420, 860));
   }
 
   picture(t, path, w, h, onClick = "") {
@@ -1243,7 +1254,7 @@ export default class FactoryHome extends View {
   takeRequest(cx) {
     if (this.surface.conversation || this.surface.dashboard) return;
     const request = shared("factory.home.chat"), pane = this.pane();
-    if (!request || pane && request.tab !== pane.tab) return;
+    if (!request || request.project || pane && request.tab !== pane.tab) return;
     setShared("factory.home.chat", null);
     if (request.close && this.full) { this.full = null; cx.notify(); return; }
     if (request.close && this.open === null) return;
@@ -1675,7 +1686,8 @@ export default class FactoryHome extends View {
     }
     if (this.surface.conversation) {
       const x = this.page && this.projects && shared("factory.project")?.chat === this.open && this.shown();
-      return x && this.replies.has(x.id) ? this.managerChat(t, x) : div();
+      if (!x || !this.replies.has(x.id)) return div();
+      return this.previews.has(this.full) ? this.fullPicture(t, true) : this.managerChat(t, x);
     }
     const center = this.hasCenter();
     const open = this.page && this.projects && center ? this.shown() : null;
@@ -1713,10 +1725,7 @@ export default class FactoryHome extends View {
     root.child(div().id("factory-home-scroll").flex_1().min_h(150).overflow_y_scrollbar().child(body)).when(Boolean(issues), (el) => el.child(this.contacts(t, live)).child(issues));
     // Menus that are not drawn are simply there when they are again.
     if (!issues || this.previews.has(this.full)) this.menus.clear();
-    if (this.previews.has(this.full)) {
-      return h_flex().id("home-full").size_full().p(24).items_center().justify_center().bg(t.background).cursor_pointer()
-        .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, open || empty ? 1500 : 420, 860));
-    }
+    if (this.previews.has(this.full)) return this.fullPicture(t, open || empty);
     const content = h_flex().size_full().min_h(0).items_start().bg(t.background).text_color(t.foreground)
       .when(Boolean(open), (el) => el.child(this.chat(t, open)))
       .when(empty, (el) => el.child(this.arrivingNothing(t)))

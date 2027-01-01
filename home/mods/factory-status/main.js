@@ -105,6 +105,7 @@ export default class FactoryStatus extends View {
     if (shows === "project") {
       const chat = shared("factory.project");
       if (chat?.chat === "jiyu") return this.openHome("jiyu");
+      if (chat?.mode === "project-chat") return setShared("factory.home.chat", { project: true, close: true });
       return this.selectConversation("project-chat");
     }
     if (shows !== "work") return showTerminal();
