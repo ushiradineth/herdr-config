@@ -998,9 +998,8 @@ export default class FactoryHome extends View {
 
   heldLine(t, id, project) {
     if (!this.page?.work?.on || !this.projects?.some((p) => p.project === project && p.held) || this.hiddenHeld.has(id)) return null;
-    const until = this.page?.work?.until;
     return h_flex().w_full().py(6).gap(7).items_center().justify_center().text_size(11.5).text_color(t.muted)
-      .child(`Waits until ${clock(new Date(until))}`)
+      .child(`Waits until ${this.page.work.clock}`)
       .child(this.link(t, `home-send-${id}`, "Send anyway", (cx) => this.sendHeld(id, cx)));
   }
 
@@ -1692,7 +1691,7 @@ export default class FactoryHome extends View {
       if (work?.on) {
         const title = work.title ?? "";
         body.child(h_flex().w_full().min_h(24).gap(6).items_center().text_size(12.8)
-          .child(div().flex_none().text_color(t.muted).child(`Work until ${clock(new Date(work.until))}`))
+          .child(div().flex_none().text_color(t.muted).child(`Work until ${work.clock}`))
           .when(Boolean(title && work.issue != null), (el) => el.child(div().min_w(0).flex_1().truncate().text_color(t.dim).cursor_pointer()
             .tooltip(title).on_click((_e, cx) => this.show(work.issue, cx)).child(title))));
         for (const allowed of work.let ?? []) body.child(div().w_full().min_h(20).truncate().text_size(12.8).text_color(t.dim)

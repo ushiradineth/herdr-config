@@ -971,7 +971,7 @@ function workClock(now) {
   return { on, next, until: on ? next : null };
 }
 export function workTime(now = Date.now()) {
-  if (!config.work) return { on: false, until: null, next: null, issue: null, title: null };
+  if (!config.work) return { on: false, until: null, next: null, issue: null, title: null, clock: null };
   const clock = workClock(now);
   const open = loadHome().issues.flatMap((issue) => {
     if (issue.status !== "handed" || issue.hold) return [];
@@ -979,7 +979,7 @@ export function workTime(now = Date.now()) {
     return holders.length ? [{ issue, at: Math.min(...holders.map(({ entry }) => entry.at ?? Infinity)) }] : [];
   }).sort((a, b) => Number(Boolean(b.issue.urgent)) - Number(Boolean(a.issue.urgent)) || a.at - b.at);
   const issue = open[0]?.issue;
-  return { on: clock.on && Boolean(issue), until: clock.until, next: clock.next, issue: issue?.id ?? null, title: issue ? nameOf(issue) : null };
+  return { on: clock.on && Boolean(issue), until: clock.until, next: clock.next, issue: issue?.id ?? null, title: issue ? nameOf(issue) : null, clock: clock.until === null ? null : workEnd(clock.until) };
 }
 const workLets = (now = Date.now()) => (loadHome().let ?? []).filter((x) => x.at <= now && now < x.until);
 export function held(project, now = Date.now(), sector) {

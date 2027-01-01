@@ -94,9 +94,10 @@ try {
   assert.equal(module.workTime().on, true);
   assert.equal(module.workTime().until, at('15:30'));
   assert.equal(module.workTime().next, at('15:30'));
+  assert.equal(module.workTime().clock, '15:30');
   assert.match(ok('work'),/Work hours: on until 15:30\. Ticket: 1: Shop checkout/);
   assert.equal(module.held('blog'), true); assert.equal(module.held('shop'), false);
-  setTime('07:29'); assert.equal(module.workTime().on, false); assert.equal(module.workTime().next, at('07:30'));
+  setTime('07:29'); assert.equal(module.workTime().on, false); assert.equal(module.workTime().next, at('07:30')); assert.equal(module.workTime().clock, null);
   setTime('07:30'); assert.equal(module.workTime().on, true);
   setTime('15:30'); assert.equal(module.workTime().on, false);
   setTime('16:00'); assert.equal(module.workTime().next, at('07:30')+86400000);
