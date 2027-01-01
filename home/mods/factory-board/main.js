@@ -41,7 +41,7 @@ function plain(title) {
 export default class FactoryBoard extends View {
   init(_props, cx) {
     this.projects = null;
-    this.follow = Boolean(_props?.follow);
+    this.follow = Boolean(props()?.follow);
     this.generation = 0;
     this.shown = props()?.project ?? null;
     this.picked = props()?.task ?? null; // task id

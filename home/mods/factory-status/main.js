@@ -126,7 +126,9 @@ export default class FactoryStatus extends View {
     const pane = manager.terminal && panes().find((p) => p.terminal === manager.terminal);
     if (manager.space && spaces().some((s) => s.id === manager.space)) run("space.select", { id: manager.space });
     if (pane) run("tab.select", { id: pane.tab });
-    this.projectTab = pane?.tab ?? spaces().find((s) => s.id === manager.space)?.tabs.find((t) => t.active)?.id;
+    // The selects take effect later: until this tab is on show, the one there is not the person leaving.
+    this.arriving = pane?.tab ?? spaces().find((s) => s.id === manager.space)?.tabs.find((t) => t.active)?.id;
+    this.projectTab = null;
     setShared("factory.project", { chat: id, mode: "project-chat" });
     run("layout.select", { stack: "project-right", child: id === "jiyu" ? "project-home" : "project-board" });
     this.selectConversation(mode, true);
@@ -472,8 +474,13 @@ export default class FactoryStatus extends View {
     } else if (page && this.page !== page && !checking()) {
       run("factory-board.focus");
     }
-    if (find(root, "main-stack")?.active === "project" && this.projectTab && tab !== this.projectTab) showTerminal();
-    this.projectTab = find(root, "main-stack")?.active === "project" ? tab : null;
+    // Reached, or closed meanwhile.
+    if (tab === this.arriving || !spaces().some((s) => s.tabs.some((x) => x.id === this.arriving))) this.arriving = null;
+    if (!this.arriving) {
+      const onProject = find(root, "main-stack")?.active === "project";
+      if (onProject && this.projectTab && tab !== this.projectTab) showTerminal();
+      this.projectTab = onProject ? tab : null;
+    }
     this.syncConversation();
     this.syncCenter(root, tab);
     this.page = page;
