@@ -11,13 +11,15 @@ const VIEW = 'factory.view' // { tab, terminal, name, cwd }
 const FRONT = 'factory.view.front'
 const machineOf = (address) => (address?.includes('/') ? address.split('/')[0] : null)
 const nameOf = (t) => t?.name || t?.program?.name || t?.address
-const activeTab = () => focused()?.tab ?? spaces().find((s) => s.active)?.tabs.find((x) => x.active)?.id ?? null
+// Each read of a list copies it whole, so a caller that reads them often passes them in: `all` is terminals(),
+// `read` any of { layout, panes, spaces, terminals }.
+const activeTab = (all) => focused()?.tab ?? (all ?? spaces()).find((s) => s.active)?.tabs.find((x) => x.active)?.id ?? null
 
 export const managersOf = (project) => [{ id: 'manager', ...project.manager, title: project.manager?.title ?? 'Manager', question: project.question }, ...(project.managers ?? [])]
 
 /** Local managers, including before the factory status has finished loading. */
-export function managerOf(address) {
-  const t = terminals().find((t) => t.address === address && t.state === 'live')
+export function managerOf(address, all = terminals()) {
+  const t = all.find((t) => t.address === address && t.state === 'live')
   if (!t || machineOf(address)) return null
   const known = shared('factory.status')?.managers?.[address]
   if (known) return known
@@ -50,10 +52,11 @@ export function projectManager(id = shared('factory.project')?.chat) {
 }
 
 /** The conversation actually in front, rather than Home's last remembered one. */
-export function chatInFront() {
-  if (centerShows() === 'project') return find(layout(), 'project-mode')?.active === 'project-chat' ? shared('factory.project')?.chat ?? null : null
-  const view = shared('factory.home.view'), pane = panes().find((p) => p.pane === view?.pane)
-  return centerShows() === 'work' && pane?.tab === activeTab() && (pane.zoomed || panes().filter((p) => p.tab === pane.tab).length === 1) ? view.id ?? null : null
+export function chatInFront(read = {}) {
+  const tree = read.layout ?? layout()
+  if (centerShows(tree) === 'project') return find(tree, 'project-mode')?.active === 'project-chat' ? shared('factory.project')?.chat ?? null : null
+  const view = shared('factory.home.view'), all = read.panes ?? panes(), pane = all.find((p) => p.pane === view?.pane)
+  return centerShows(tree) === 'work' && pane?.tab === activeTab(read.spaces) && (pane.zoomed || all.filter((p) => p.tab === pane.tab).length === 1) ? view.id ?? null : null
 }
 
 /** Only an agent's own terminal in the work area gets the chat switch. */
@@ -71,11 +74,11 @@ export function terminalInFront() {
   return null
 }
 
-export function here() {
-  const space = spaces().find((s) => s.active)
+export function here(read = {}) {
+  const space = (read.spaces ?? spaces()).find((s) => s.active)
   const f = focused()
-  const tab = activeTab()
-  const all = terminals()
+  const tab = activeTab(read.spaces)
+  const all = read.terminals ?? terminals()
   const live = (address) => all.find((t) => t.address === address && t.state === 'live')
   const peeked = f && f.pane === null ? f.terminal : null
   const kept = shared(VIEW)?.tab === tab ? shared(VIEW) : null
@@ -83,7 +86,7 @@ export function here() {
   if (sub?.cwd) return { terminal: sub.address, name: nameOf(sub), parent: sub.parent ?? null, kept: !peeked, tab, on: machineOf(sub.address), cwd: sub.cwd }
   // A task whose agent is gone still has its folder.
   if (kept?.cwd) return { terminal: null, name: kept.name, parent: kept.parent ?? kept.name, kept: true, tab, on: machineOf(kept.terminal), cwd: kept.cwd }
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null
+  const pane = f?.pane ? (read.panes ?? panes()).find((p) => p.pane === f.pane) : null
   const own = live(f?.terminal)
   return { terminal: own?.address ?? null, name: own ? nameOf(own) : null, parent: null, kept: false, tab, on: space?.machine ?? null, cwd: pane?.cwd || f?.cwd || space?.folder || null }
 }
@@ -184,7 +187,7 @@ export const find = (node, id) => (node?.id === id ? node : (node?.children ?? [
 /** Whether the shown layout has a center to open documents in. */
 export const hasCenter = () => Boolean(find(layout(), 'viewer'))
 /** What the center shows: work (the terminal), viewer or factory. */
-export const centerShows = () => find(layout(), 'main-stack')?.active ?? null
+export const centerShows = (tree = layout()) => find(tree, 'main-stack')?.active ?? null
 export const docs = () => shared(DOCS)?.[activeTab()] ?? { active: null, list: [] }
 export const activeDoc = () => (centerShows() === 'viewer' ? docs().list.find((d) => d.id === docs().active) ?? null : null)
 

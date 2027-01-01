@@ -124,12 +124,13 @@ export default class FactoryStatus extends View {
     const manager = projectManager(id);
     if (!manager) return;
     const pane = manager.terminal && panes().find((p) => p.terminal === manager.terminal);
-    if (manager.space && spaces().some((s) => s.id === manager.space)) run("space.select", { id: manager.space });
-    if (pane) run("tab.select", { id: pane.tab });
-    // The selects take effect later: until this tab is on show, the one there is not the person leaving.
+    // The selects take effect later, and the focus can move during the call. So the page's new choice comes
+    // first, and until its tab is on show, the one there is neither the person leaving nor wrong.
     this.arriving = pane?.tab ?? spaces().find((s) => s.id === manager.space)?.tabs.find((t) => t.active)?.id;
     this.projectTab = null;
-    setShared("factory.project", { chat: id, mode: "project-chat" });
+    setShared("factory.project", { chat: id, mode: mode === "project-terminal" && manager.live?.status ? mode : "project-chat" });
+    if (manager.space && spaces().some((s) => s.id === manager.space)) run("space.select", { id: manager.space });
+    if (pane) run("tab.select", { id: pane.tab });
     run("layout.select", { stack: "project-right", child: id === "jiyu" ? "project-home" : "project-board" });
     this.selectConversation(mode, true);
   }
@@ -143,12 +144,19 @@ export default class FactoryStatus extends View {
       if (pane) { run("tab.select", { id: pane.tab }); run("pane.focus", { pane: pane.pane }); }
       return showWork();
     }
-    if (mode === "project-terminal") run("agent.focus", { terminal: manager.terminal });
+    if (mode === "project-terminal") this.focusAgent(manager.terminal);
     setShared("factory.project", { chat: manager.id, mode });
     run("layout.select", { stack: "project-mode", child: mode });
     if (opening) run("layout.select", { stack: "main-stack", child: "project" });
     if (mode === "project-terminal") run("pane.focus", { terminal: manager.terminal });
     this.projectCorrection = null;
+  }
+
+  // Focusing an agent brings its tab with it: that move is ours, not the person leaving the page.
+  focusAgent(terminal) {
+    const tab = panes().find((p) => p.terminal === terminal)?.tab;
+    if (tab && tab !== shownTab()) { this.arriving = tab; this.projectTab = null; }
+    run("agent.focus", { terminal });
   }
 
   swapConversation() {
@@ -162,7 +170,8 @@ export default class FactoryStatus extends View {
   }
 
   syncConversation() {
-    if (find(layout(), "main-stack")?.active !== "project") return;
+    // Not there yet: what is on show is still the place before.
+    if (this.arriving || find(layout(), "main-stack")?.active !== "project") return;
     const selected = shared("factory.project");
     if (selected?.chat && !selected.mode) return this.selectConversation(find(layout(), "project-mode")?.active ?? "project-chat");
     if (selected?.mode && find(layout(), "project-mode")?.active !== selected.mode) return this.selectConversation(selected.mode);
@@ -175,7 +184,7 @@ export default class FactoryStatus extends View {
     const correction = `${manager.id}/${manager.terminal}/${shown}`;
     if (correction === this.projectCorrection) return;
     this.projectCorrection = correction;
-    run("agent.focus", { terminal: manager.terminal });
+    this.focusAgent(manager.terminal);
   }
 
   // Home shows the chat or issue named, else what was open there last. Starts Jiyu if needed.

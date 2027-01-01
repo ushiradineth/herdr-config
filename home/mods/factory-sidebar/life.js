@@ -23,9 +23,9 @@ let offered = null;
 
 // Started as `life` itself, or a program standing in Life's folder (`exec life` in a shell). A shell
 // there is not Life: it is what a restart leaves behind.
-export function lifeTerminals() {
-  const folders = new Map(panes().map((p) => [p.terminal, p.cwd]));
-  return terminals().filter((x) => x.state === "live" && !x.address.includes("/") && !ended.has(x.address) && !x.program?.shell
+export function lifeTerminals(read = {}) {
+  const folders = new Map((read.panes ?? panes()).map((p) => [p.terminal, p.cwd]));
+  return (read.terminals ?? terminals()).filter((x) => x.state === "live" && !x.address.includes("/") && !ended.has(x.address) && !x.program?.shell
     && (x.argv?.[0] === lifeCommand() || (folders.get(x.address) ?? x.foreground?.cwd) === lifeFolder()));
 }
 
