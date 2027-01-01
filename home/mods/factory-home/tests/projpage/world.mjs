@@ -1,7 +1,7 @@
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
-import { NODE } from "./kit.mjs";
+import { NODE, reads } from "./kit.mjs";
 
 export const ROOT = new URL("../../../", import.meta.url).pathname.replace(/\/$/, "");
 const here = (f) => new URL(f, import.meta.url).href;
@@ -119,16 +119,21 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
   };
   // What the person sees of the Home pane, or null while it is not on screen.
   W.visible = () => tabOf() === "home" && W.stack === "work" && W.tabs.home.panes.some((p) => p.pane === "D") && [null, "D"].includes(W.tabs.home.zoomed);
+  // Every render goes through here, so that a write inside one fails.
+  W.drawn = (render) => {
+    const before = W.drawing;
+    W.drawing = true;
+    try { return render(); } finally { W.drawing = before; }
+  };
   W.draw = () => {
     if (W.drawing) return;
-    W.drawing = true;
-    try {
+    W.drawn(() => {
       W.status?.render(W.status.cx);
       if (W.board) { W.part = find(W.layout, "project-board").content.props; W.boardTree = W.board.render(W.board.cx); W.part = {}; }
       if (W.conversation) W.chatTree = W.conversation.render(W.conversation.cx);
       W.headerTree = W.header?.render(W.header.cx);
       if (W.home) { W.tree = W.home.render(W.home.cx); if (W.visible()) W.frames.push(centerOf(W.tree)); }
-    } finally { W.drawing = false; }
+    });
   };
   const flush = async () => {
     for (let i = 0; i < 50; i++) {
@@ -142,8 +147,8 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
   };
   W.turn = async (fn) => { fn(); W.draw(); await flush(); W.draw(); };
   const context = () => {
-    const cx = { dead: false, notify: () => W.draw(), spawn: (fn) => { const p = Promise.resolve(fn(cx)); p.catch((e) => { throw e; }); return p; }, sleep: () => Promise.resolve(), open_url() {}, write_to_clipboard() {}, focus_handle: () => ({focus(){}}), stop_propagation() {} };
-    cx.timer = { after: (ms, fn) => W.timers.push({ at: W.time + ms, fn, cx }), every: (ms, fn) => W.timers.push({ at: W.time + ms, fn, cx, every: ms }) };
+    const cx = { dead: false, notify: () => { reads("cx.notify"); W.draw(); }, spawn: (fn) => { reads("cx.spawn"); const p = Promise.resolve(fn(cx)); p.catch((e) => { throw e; }); return p; }, sleep: () => Promise.resolve(), open_url() {}, write_to_clipboard() {}, focus_handle: () => ({focus(){}}), stop_propagation() {} };
+    cx.timer = { after: (ms, fn) => { reads("cx.timer.after"); W.timers.push({ at: W.time + ms, fn, cx }); }, every: (ms, fn) => { reads("cx.timer.every"); W.timers.push({ at: W.time + ms, fn, cx, every: ms }); } };
     return cx;
   };
   const mount = (Class, props = {}) => { W.part = props; const view = new Class(); view.cx = context(); view.init(props, view.cx); W.part = {}; return view; };

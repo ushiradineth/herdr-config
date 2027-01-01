@@ -212,7 +212,8 @@ export default class FactoryHome extends View {
     return saveDrafts()?.catch((e) => { this.error = String(e?.message ?? e); });
   }
 
-  syncDraftInput(input) {
+  // Brings a box, or all of a card's, up to the shared draft, with its pictures' markers. True if it had to.
+  syncDraftInput(input, cx) {
     if (!this.draftsReady) return false;
     const c = input.draftCard;
     if (c) {
@@ -224,21 +225,20 @@ export default class FactoryHome extends View {
       c.inputs.forEach((box, i) => box.set_value(c.answers[c.message.questions[i].id]?.text ?? ""));
       c.saved = saved;
       c.motion = null;
+      for (const box of c.inputs) this.findPaths(box, cx);
       return true;
     }
     const key = input.draftKey;
     if (key === undefined || sentText(input.content()) === (this.drafts[key] ?? "")) return false;
     input.set_value(this.drafts[key] ?? "");
     if (this.drafts[key]) this.unsent.add(key); else this.unsent.delete(key);
+    this.findPaths(input, cx);
     return true;
   }
 
   syncDraftInputs(cx) {
     for (const input of [this.newIssue, ...this.replies.values(), ...[...this.cards.values()].flatMap((c) => c.inputs)]) {
-      if (this.syncDraftInput(input)) {
-        for (const box of input.draftCard?.inputs ?? [input]) this.findPaths(box, cx);
-        cx.notify();
-      }
+      if (this.syncDraftInput(input, cx)) cx.notify();
     }
   }
 
@@ -684,7 +684,7 @@ export default class FactoryHome extends View {
   // `factory home archive` deletes it. The marker goes in at once, so the box holds its place while the file is
   // written; selected text stays until there is a picture to put in its place.
   paste(input, cx) {
-    this.syncDraftInput(input);
+    this.syncDraftInput(input, cx);
     const folder = `${home()}/.local/state/factory/images`, file = `${folder}/${Date.now()}.png`;
     const { start, end } = input.selected_range(), selected = input.value().slice(start, end);
     let done;
@@ -705,7 +705,7 @@ export default class FactoryHome extends View {
         if (!paths.length) error = r.code === 0 ? "There is no picture to paste." : "Couldn't save the picture.";
       } catch (e) { error = String(e?.message ?? e); }
       if (error) this.error = error;
-      if (this.syncDraftInput(input)) this.findPaths(input, cx);
+      this.syncDraftInput(input, cx);
       const held = !this.closed && input.tokens().find(({ token }) => token.id === file); // unless the person took it out
       if (held) {
         const over = !error && input.value().slice(0, held.range.start).endsWith(selected) ? selected.length : 0;
@@ -719,7 +719,7 @@ export default class FactoryHome extends View {
 
   // Puts a marker for each picture over a stretch of the text, or takes the stretch out. The cursor keeps its place.
   place(input, start, end, paths, cx) {
-    if (this.syncDraftInput(input)) return this.findPaths(input, cx);
+    if (this.syncDraftInput(input, cx)) return;
     const at = input.selected_range().start, now = start + paths.length * MARKER.length;
     input.set_selected_range({ start, end });
     if (!paths.length) input.replace("");
@@ -733,7 +733,7 @@ export default class FactoryHome extends View {
 
   // The path of a picture on this Mac becomes its marker too. Each path is looked up once.
   findPaths(input, cx) {
-    this.syncDraftInput(input);
+    if (this.syncDraftInput(input, cx)) return; // which looked them up
     for (const { raw, found } of pathsIn(input.value())) {
       let known = this.looked.get(raw);
       if (known === null) continue;
@@ -757,7 +757,7 @@ export default class FactoryHome extends View {
     }
   }
   swap(input, raw, cx) {
-    this.syncDraftInput(input);
+    this.syncDraftInput(input, cx);
     const m = pathsIn(input.value()).find((m) => m.raw === raw);
     if (m) this.place(input, m.index, m.index + raw.length, [this.looked.get(raw)], cx);
   }

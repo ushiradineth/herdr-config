@@ -1,4 +1,7 @@
 export const NODE = Symbol("node");
+// Herdr refuses state changes while a view draws, and so does the stand-in.
+export const reads = (name) => { if (globalThis.W?.drawing) throw new Error(`${name}() during render`); };
+const guard = (object, names) => { for (const name of names) { const fn = object[name]; object[name] = (...args) => { reads(name); return fn.apply(object, args); }; } return object; };
 export function el(type, arg) {
   const node = { type, arg, id: null, children: [], handlers: {}, styles: [] };
   const add = (c) => { if (c === null || c === undefined || c === false) throw new Error(`child(${c}) on ${node.type}#${node.id}`); node.children.push(c); };
@@ -26,10 +29,12 @@ export const h_flex = () => el("h_flex");
 export const Textarea = { new: (input) => el("textarea", input) };
 export const TextView = { markdown: (id, text) => el("markdown", text).id(id) };
 export const ScrollHandle = { new: () => {
+  reads("ScrollHandle.new");
   const h = { y: 0, offset: () => ({ x: 0, y: h.y }), content_size: () => ({ height: 2000 }), viewport_size: () => ({ height: 500 }), scroll_to_item: () => { h.y = 1500; } };
-  return h;
+  return guard(h, ["scroll_to_item"]);
 } };
 export const TextareaState = { new: ({ placeholder } = {}) => {
+  reads("TextareaState.new");
   let value = "", tokens = [], selection = {start:0,end:0};
   const handlers = {};
   const snapshot = () => structuredClone(tokens);
@@ -39,7 +44,7 @@ export const TextareaState = { new: ({ placeholder } = {}) => {
     value = value.slice(0,start) + text + value.slice(end);
     selection = {start:start + text.length,end:start + text.length};
   };
-  return {
+  return guard({
     placeholder, handlers, set_auto_grow() {},
     set_value(v) { value = v; tokens = []; selection = {start:v.length,end:v.length}; },
     value: () => value, content: () => ({text:value,tokens:snapshot()}), tokens: snapshot,
@@ -47,7 +52,7 @@ export const TextareaState = { new: ({ placeholder } = {}) => {
     selected_range: () => ({...selection}), set_selected_range(r) { selection = {...r}; }, replace,
     replace_with_token(token) { const start = selection.start; replace(token.text); tokens.push({token:{...token},range:{start,end:start + token.text.length}}); tokens.sort((a,b) => a.range.start - b.range.start); },
     release() {},
-  };
+  }, ["set_auto_grow", "set_value", "on", "focus", "set_selected_range", "replace", "replace_with_token", "release"]);
 } };
 
 export const InputState = TextareaState;

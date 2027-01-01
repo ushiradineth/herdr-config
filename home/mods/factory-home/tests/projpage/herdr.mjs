@@ -1,5 +1,5 @@
+import { reads } from "./kit.mjs";
 const W = () => globalThis.W;
-const reads = (name) => { if (W().drawing) throw new Error(`${name}() during render`); };
 export const appHome = () => "/scratch/app";
 export const home = () => "/scratch/home";
 export const checking = () => false;
@@ -14,11 +14,11 @@ export const focused = () => W().focused();
 export const spaces = () => W().spaces();
 export const terminals = () => W().terminals.map((t) => ({ ...t }));
 export const readTextFile = async (path) => (W().readFile ? W().readFile(path) : W().files.get(path) ?? null);
-export const writeTextFile = async (path, text) => { W().files.set(path, text); };
-export const exec = (cmd, args, options) => W().exec(cmd, args, options);
+export const writeTextFile = async (path, text) => { reads("writeTextFile"); W().files.set(path, text); };
+export const exec = (cmd, args, options) => { reads("exec"); return W().exec(cmd, args, options); };
 export const hc = async () => ({ code: 0, stdout: "{}", stderr: "" });
-export const openOverlay = () => {};
-export const notify = (n) => { W().notes.push(n); };
+export const openOverlay = () => { reads("openOverlay"); };
+export const notify = (n) => { reads("notify"); W().notes.push(n); };
 export const watchFolder = () => new Promise((resolve) => W().watchers.push(resolve));
 export const nextCommand = () => new Promise((resolve) => { W().listener = resolve; });
 
@@ -29,10 +29,10 @@ export const agents = () => W().terminals.filter(t => t.state === "live").flatMa
   const p = W().panes().find(p => p.terminal === t.address);
   return p ? [{...t, tab:p.tab}] : [];
 });
-export const setAgentOrder = () => {};
+export const setAgentOrder = () => { reads("setAgentOrder"); };
 export const updates = () => ({});
 export const settings = () => ({});
-export const closeOverlay = () => {};
-export const setBadge = () => {};
+export const closeOverlay = () => { reads("closeOverlay"); };
+export const setBadge = (text) => { reads("setBadge"); W().badge = text; };
 
 export const keys = () => [];

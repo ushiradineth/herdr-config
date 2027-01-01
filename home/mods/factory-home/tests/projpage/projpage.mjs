@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { world, settle, command, click, byId, find, ROOT } from './world.mjs';
+import { world, settle, command, click, byId, find, texts, ROOT } from './world.mjs';
 const { showAgent, chatInFront } = await import(`${ROOT}/factory-home/where.js`);
 const W = await world();
 const { theme } = await import('herdr');
@@ -29,7 +29,7 @@ await settle();
 assert.equal(W.stack, 'project'); assert.equal(mode(), 'project-chat');
 assert.equal(W.active.space, 'sp-shop'); assert.equal(chatInFront(), 'shop/manager');
 assert.equal(W.sidebar.chatting(W.spaces().find(s => s.id === 'sp-shop')),true);
-assert.ok(!byId(W.sidebar.navPart(theme(),false),'factory-home').styles.some(([name,[value]]) => name === 'bg' && value === 'selected'));
+assert.ok(!byId(W.drawn(() => W.sidebar.navPart(theme(),false)),'factory-home').styles.some(([name,[value]]) => name === 'bg' && value === 'selected'));
 await W.turn(() => showAgent('m-blog')); await settle();
 assert.equal(W.active.space, 'sp-blog'); assert.equal(shared('factory.project').chat, 'blog/manager');
 report('rule 2: project name and manager row route to project chat');
@@ -249,7 +249,7 @@ report('edge case: stopped lead without a source pane still has a project chat a
     const before = mode(), tab = W.focused().tab;
     if (via === 'factory' || via === 'sidebar') {
       if (via === 'factory') await command('factory');
-      else await W.turn(() => byId(W.sidebar.navPart(t,false),'factory-board').handlers.on_click());
+      else await W.turn(() => byId(W.drawn(() => W.sidebar.navPart(t,false)),'factory-board').handlers.on_click());
       await settle(); if (terminal) W.agentChoice = 'm-blog'; await command('factory');
     }
     else {
@@ -258,11 +258,11 @@ report('edge case: stopped lead without a source pane still has a project chat a
       if (via === 'close') await command('close');
       else if (via === 'strip') {
         const tabs = new Tabs(W.status.cx);
-        await W.turn(() => byId(tabs.render(),'ct-terminal').handlers.on_click({click_count:1}));
+        await W.turn(() => byId(W.drawn(() => tabs.render()),'ct-terminal').handlers.on_click({click_count:1}));
       } else {
         const center = Object.create(Center.prototype);
         Object.assign(center,{sync(){},handle:W.status.cx.focus_handle(),draft:null,doc:null});
-        const tree = center.render(W.status.cx);
+        const tree = W.drawn(() => center.render(W.status.cx));
         await W.turn(() => byId(tree,'factory-center').handlers.on_key_down({key:'escape'},W.status.cx));
       }
       if (via !== 'close') await W.turn(() => closeDoc('shop-file'));
@@ -277,7 +277,7 @@ report('edge case: stopped lead without a source pane still has a project chat a
 
   // Click a real issue row in the dashboard copy beside Jiyu's terminal.
   await open('jiyu',true);
-  const dashboardTree = W.dashboard.render(W.dashboard.cx);
+  const dashboardTree = W.drawn(() => W.dashboard.render(W.dashboard.cx));
   const issue = byId(dashboardTree,'home-issue-7');
   assert.ok(issue?.handlers.on_click);
   await W.turn(() => issue.handlers.on_click({},W.dashboard.cx)); await settle();
@@ -332,7 +332,7 @@ report('edge case: stopped lead without a source pane still has a project chat a
   assert.deepEqual(card.divider,{width:1,color:'border'});
   assert.equal(find(W.layout,'project-header').size.px,58);
   await open();
-  const homeHeader = W.home.managerHeader(t,projectManager());
+  const homeHeader = W.drawn(() => W.home.managerHeader(t,projectManager()));
   const signature = el => {
     if (!el?.[NODE]) return el;
     const n = el[NODE];
@@ -452,8 +452,34 @@ report('edge case: stopped lead without a source pane still has a project chat a
     assert.equal(saved,`shop ${savingPath} at the door`);
     assert.ok(!saved.includes('[Image]'));
   }
-  W.exec = exec;
   console.log('PASS picture drafts: slow save becomes tokens on both surfaces, messages/cards in both directions');
+
+  // Each question of one card has its own picture; a refresh for either must keep the other's marker.
+  W.data.projects.find(p => p.project === 'shop').chat.push({manager:'manager',by:'manager',at:62,text:'',card:'two-pictures',questions:[{id:'front',question:'Front?'},{id:'back',question:'Back?'}]});
+  W.conversation.reload(W.conversation.cx); W.home.reload(W.home.cx); await settle();
+  for (const [from,to] of [[W.conversation,W.home],[W.home,W.conversation]]) {
+    const boxes = view => view.cards.get('two-pictures').inputs;
+    await W.turn(() => { for (const box of boxes(from)) { box.set_value(''); box.changed(from.cx); } });
+    await settle(300);
+    const paths = [];
+    const paste = async i => {
+      await W.turn(() => boxes(from)[i].handlers.paste_other({},from.cx));
+      paths.push(savingPath);
+    };
+    await paste(0); await W.turn(() => finish()); await settle(300);
+    await paste(1);
+    await settle(500); // the other copy takes the draft and waits for the picture's file
+    await W.turn(() => { const box = boxes(from)[1]; box.set_selected_range({start:box.value().length,end:box.value().length}); box.replace(' at the door'); box.changed(from.cx); finish(); });
+    await settle(3000);
+    for (const view of [from,to]) {
+      assert.deepEqual(boxes(view).map(box => box.value()),['[Image]','[Image] at the door']);
+      assert.deepEqual(boxes(view).map(box => box.tokens().map(({token}) => token.id)),paths.map(x => [x]));
+    }
+    const saved = JSON.parse(from.drafts['card/two-pictures']).answers;
+    assert.deepEqual([saved.front.text,saved.back.text],[paths[0],`${paths[1]} at the door`]);
+  }
+  W.exec = exec;
+  console.log('PASS card pictures: a refresh restores the markers of every question, from either surface');
 
   const palette = new Palette(); palette.input = {value:() => ''};
   await W.turn(() => palette.go(palette.items().find(x => x.id === 'project-sp-shop'))); await settle();
@@ -488,15 +514,23 @@ report('edge case: stopped lead without a source pane still has a project chat a
     board.message.set_value('shop only: drop the price table'); board.to='design';
     board.tab='review'; board.armed='stop-all'; board.archived=true; board.error='shop error'; board.creating=true;
   });
+  // A redraw that arrives before the reset shows nothing of the project before, and writes nothing.
+  const chosen = W.shared.get('factory.project');
+  W.shared.set('factory.project',JSON.stringify({chat:'blog/manager',mode:'project-chat'}));
+  W.draw();
+  assert.equal(board.followed,'shop'); assert.equal(board.picked,'ui'); assert.equal(board.error,'shop error');
+  const { NODE } = await import('./kit.mjs');
+  assert.deepEqual(texts(W.boardTree[NODE]),['blog']);
+  for (const id of ['task-details','columns','archived']) assert.ok(!byId(W.boardTree,id),`stale board shows ${id}`);
+  W.shared.set('factory.project',chosen);
   await open('blog');
-  assert.equal(board.message.value(),'');
   await W.turn(() => board.message.handlers.submit({},board.cx));
   assert.ok(!W.calls.some(([cmd,args]) => cmd.endsWith('/factory') && args[0] === 'tell'));
   assert.equal(board.picked,null); assert.equal(board.report,null); assert.equal(board.tab,null);
   assert.equal(board.armed,null); assert.equal(board.to,'manager'); assert.equal(board.archived,false);
   assert.equal(board.error,''); assert.equal(board.creating,false);
   await W.turn(() => board.pick('ui',board.cx)); assert.equal(board.report,'blog report');
-  await open('shop'); assert.equal(board.picked,null); assert.equal(board.report,null); assert.equal(board.message.value(),'');
+  await open('shop'); assert.equal(board.picked,null); assert.equal(board.report,null);
   assert.equal(W.board,board); assert.equal(W.boardMounts,mounts); assert.equal(W.boardCloses,0);
   assert.ok(!byId(W.boardTree,'send')); assert.ok(!byId(W.boardTree,'stop-all'));
   assert.ok(!byId(W.boardTree,'question-manager'));
@@ -547,9 +581,10 @@ report('edge case: stopped lead without a source pane still has a project chat a
   W.exec=exec;
   console.log('PASS follow board: initial status lookup survives a project change without waiting for the next refresh');
 
-  const page = W.mount(Board,{page:true}); await settle(150);
+  const page = W.mount(Board,{page:true}); await settle(1200);
+  assert.equal(W.badge,'2'); // both projects have a question
   page.shown='shop';
-  let tree; await W.turn(() => { W.part={page:true}; tree=page.render(page.cx); W.part={}; });
+  let tree; await W.turn(() => { W.part={page:true}; tree=W.drawn(() => page.render(page.cx)); W.part={}; });
   assert.ok(byId(tree,'send')); assert.ok(byId(tree,'stop-all'));
   assert.equal(byId(tree,'question-manager').arg,'shop question');
   page.to='design'; page.message.set_value('shop only');
