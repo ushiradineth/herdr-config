@@ -5,7 +5,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
 import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { showAgent, managersOf, centerShows, showTerminal } from "./where.js";
+import { showAgent, managersOf, centerShows, showTerminal, chatFolder } from "./where.js";
 import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
 
 // What Home shows again: the last chat or issue opened, null once it is closed or gone. Never Life.
@@ -1077,6 +1077,12 @@ export default class FactoryHome extends View {
   navigate(target, cx) {
     if (target.terminal || target.chat !== "life") this.life.leave();
     if (!target.terminal) {
+      const pane = this.pane();
+      target.openFolder = target.chat !== this.open || !this.hasCenter() || focused()?.tab !== pane?.tab || centerShows() !== "work";
+      if (target.openFolder && this.hasCenter() && focused()?.tab === pane.tab && centerShows() === "work") {
+        chatFolder(target.chat, pane.tab);
+        target.openFolder = false;
+      }
       // What is already in the center stays as it is, scrolled where the person left it.
       if (target.chat === this.open && this.hasCenter()) this.keepBottom(cx);
       else {
@@ -1102,6 +1108,10 @@ export default class FactoryHome extends View {
         let ready = false;
         if (pane && (!target.tab || pane.tab === target.tab)) {
           const zoomed = all.find((p) => p.tab === pane.tab && p.zoomed);
+          if (target.openFolder && (pane.zoomed || all.filter((p) => p.tab === pane.tab).length === 1 || (focused()?.tab === pane.tab && centerShows() === "work"))) {
+            chatFolder(target.chat, pane.tab);
+            target.openFolder = false;
+          }
           if (target.terminal) {
             if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab || zoomed || centerShows() !== "work") showAgent(target.terminal, { terminal: true });
             else ready = true;
