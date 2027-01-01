@@ -231,7 +231,7 @@ function answerCard(card, file) {
     const state = load(project), message = managersOf(state).flatMap((m) => projectMessages(state, m.id).map((q) => ({ ...q, manager: m.id }))).find((m) => m.card === card);
     if (!message) continue;
     let text;
-    const sent = post(project, message.manager, (s) => {
+    const sent = post(project, message.manager, (s, mail) => {
       const messages = projectMessages(s, message.manager), asked = messages.find((m) => m.card === card);
       const holder = message.manager === LEAD ? s : managerRef(s, message.manager);
       if (asked.issue && loadHome().issues.some((i) => String(i.id) === String(asked.issue) && i.status === "archived")) refuse("Already answered.");
@@ -241,10 +241,10 @@ function answerCard(card, file) {
       for (const m of messages) if (m.card === card) Object.assign(m, answer);
       closeCards(messages.filter((m) => m.with !== "jiyu"));
       if (holder.question?.with !== "jiyu") holder.question = null;
-      chatted(s, message.manager, "person", text);
-      return fromPerson(`${NEWS} the person answers your question:\n${text}\n\nAnswer them on Home, if it needs one: ${SELF} chat "..."`);
+      chatted(s, message.manager, "person", text, Date.now(), { mail });
+      return { ...fromPerson(`${NEWS} the person answers your question:\n${text}\n\nAnswer them on Home, if it needs one: ${SELF} chat "..."`), work: true };
     });
-    alsoJiyu(`The person answered ${project}'s question:\n${text}`);
+    alsoJiyu(`The person answered ${project}'s question:\n${text}${sent.waiting ?? ""}`);
     return say(sent.delivered ? "Sent." : sent.text);
   }
   const result = changeHome((home) => {
@@ -1837,15 +1837,15 @@ function deliver(now) {
   if (carry()) runDelivery(); // came in while this one was leaving
 }
 export function deliveryPause() {
-  if (!heldCommands().length || jiyuQuestions().length) return 3000;
+  if ((!heldCommands().length && !heldMail().length) || jiyuQuestions().length) return 3000;
   const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
-  const mail = boxes.some((box) => live.has(box.terminal) || fs.existsSync(sentFile(box.project, box.id)));
+  const mail = boxes.some((box) => managerRef(load(box.project), box.id).mail.some((m) => !mailHeld(box.project, box.id, m)) && (live.has(box.terminal) || fs.existsSync(sentFile(box.project, box.id))));
   return mail || (fs.existsSync(RING) && jiyuTerminal()) ? 3000 : 15_000;
 }
 // Tries what waits, once. Questions keep it alive even when no agent runs.
 export function carry(clocks = new Map()) {
   const workWaits = passHeld();
-  let waits = passQuestions(clocks) || workWaits;
+  let waits = passQuestions(clocks) || workWaits || heldMail().length > 0;
   const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
   for (const { project, id, terminal } of boxes) {
     if (!live.has(terminal) && !fs.existsSync(sentFile(project, id))) continue; // not running: a later command looks again
@@ -1905,6 +1905,9 @@ export function passQuestions(clocks, now = Date.now()) {
 // ---- mail: what is for a manager is stored in its project first, then typed into its terminal
 
 const mailboxes = () => projects().flatMap((project) => managersOf(load(project)).filter((m) => m.mail?.length).map(({ id, terminal }) => ({ project, id, terminal })));
+const mailHeld = (project, manager, message) => Boolean(message.work && !message.anyway && !wasSent(project, manager, message) && held(project));
+const workMail = () => mailboxes().flatMap(({ project, id }) => managerRef(load(project), id).mail.filter((m) => m.work && !wasSent(project, id, m)).map((m) => ({ project, manager: id, ...m })));
+const heldMail = () => workMail().filter((m) => mailHeld(m.project, m.manager, m));
 const called = (project, manager) => `${project}'s ${manager.title && manager.title !== "Manager" ? manager.title : "manager"}`;
 // The person's words are typed as they are, marked as theirs. All else starts with whose it is.
 const fromPerson = (text) => ({ from: "person", person: true, text });
@@ -1929,7 +1932,7 @@ function letter(words, answers = false) {
 }
 
 const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-// Held while a mailbox's oldest message is typed, so no two processes type it. A file beside the state
+// Held while a mailbox's message is typed, so no two processes type it. A file beside the state
 // folder, not a field in it: a try that types nothing changes no state. null: another has it.
 function claimMail(project, id) {
   const file = `${STATE}-claim-${project}.${id}`;
@@ -1971,15 +1974,16 @@ function terminalDetails(id, terminal) {
   return terminal;
 }
 const readyForMail = (terminal) => RESTING.has(wordOf(terminal)) || (!wordOf(terminal) && !starting(terminal));
-// Types a manager's oldest message. It leaves the state only once hc took it.
-function sendMail(project, id, live) {
+// Types the oldest message allowed through. It leaves the state only once hc took it.
+function sendMail(project, id, live, only) {
   const stored = () => managerRef(load(project), id);
   if (!stored().mail?.length) return "none";
   const claim = claimMail(project, id);
   if (!claim) return "busy";
   try {
-    const manager = stored(), message = manager.mail?.[0]; // read again: another may have just typed it
-    if (!message) return "none";
+    const manager = stored(), message = manager.mail?.find((m) => wasSent(project, id, m))
+      ?? manager.mail?.find((m) => (!only || m.id === only) && !mailHeld(project, id, m));
+    if (!message) return manager.mail?.length ? "held" : "none";
     if (!wasSent(project, id, message)) {
       const terminal = terminalDetails(manager.terminal, live.get(manager.terminal));
       if (!terminal) return "gone";
@@ -1992,7 +1996,7 @@ function sendMail(project, id, live) {
     return "sent";
   } finally { fs.rmSync(claim, { force: true }); }
 }
-// Oldest first, until one doesn't go.
+// Oldest allowed first, skipping messages held for work.
 function flush(project, id, live = liveTerminals()) {
   let result;
   do result = sendMail(project, id, live); while (result === "sent");
@@ -2003,9 +2007,9 @@ function flush(project, id, live = liveTerminals()) {
 function post(project, id, make) {
   let message;
   mutate(project, (s) => {
-    const content = make(s);
+    const mail = randomUUID(), content = make(s, mail);
     if (!content) return;
-    message = { id: randomUUID(), at: Date.now(), ...content };
+    message = { id: mail, at: Date.now(), ...content };
     (managerRef(s, id).mail ??= []).push(message);
   });
   if (!message) return { delivered: true, text: "" };
@@ -2021,19 +2025,42 @@ function post(project, id, make) {
   if (!delivered) {
     try { up = liveTerminals().has(manager.terminal); } catch {}
   }
+  const waiting = !delivered && mailHeld(project, id, message) ? ` Waits until ${workEnd(workTime().until)}.` : "";
+  if (waiting) return { delivered, text: waiting.trim(), waiting };
   const text = delivered ? `Sent to ${who}.` : up ? `Stored; ${who} gets it when it can.` : `Stored; ${who} isn't running and gets it once opened: ${SELF} open ${project}`;
   return { delivered, text: `${text}${state.status === "finished" ? " The project is finished." : ""}` };
+}
+function sendAnyway(mail) {
+  for (const project of projects()) {
+    const manager = managersOf(load(project)).find((m) => m.mail?.some((x) => x.id === mail));
+    if (!manager) continue;
+    const found = withLock(project, () => {
+      const message = managerRef(load(project), manager.id).mail?.find((m) => m.id === mail);
+      if (!message || wasSent(project, manager.id, message)) return false;
+      updateState(project, (s) => { managerRef(s, manager.id).mail.find((m) => m.id === mail).anyway = true; });
+      return true;
+    });
+    if (!found) return say("That message was already sent.");
+    try {
+      const live = liveTerminals();
+      while (sendMail(project, manager.id, live, mail) === "sent") {}
+    } catch {} // stored is enough; delivery retries it
+    const pending = managerRef(load(project), manager.id).mail?.some((m) => m.id === mail);
+    if (pending) runDelivery();
+    return say(pending ? "Stored; the manager gets it when it can." : "Sent.");
+  }
+  say("No waiting message with that id; it may already have been sent.");
 }
 // Questions need a clock even when no agent can take mail.
 function deliverable() {
   if (config.work && (heldCommands().length || projects().some((p) => load(p).workResults?.length || load(p).tasks.some((t) => t.heldRun)))) return true;
-  if (jiyuQuestions().length) return true;
+  if (jiyuQuestions().length || heldMail().length) return true;
   const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
   return boxes.some((box) => live.has(box.terminal));
 }
 // Mail that has waited more than a minute, and why.
 function unread(project, manager, live) {
-  const mail = manager.mail ?? [];
+  const mail = (manager.mail ?? []).filter((m) => !mailHeld(project, manager.id, m));
   if (!mail.some((m) => Date.now() - m.at > MINUTE)) return [];
   const terminal = live.get(manager.terminal);
   const why = !terminal ? "not running" : wordOf(terminal) === "blocked" ? "needs permission" : starting(terminal) ? "starting" : "its terminal takes no message";
@@ -2096,6 +2123,10 @@ const complete = (home, issue, summary, inbox = null) => {
   Object.assign(issue, { status: "complete", summary, asks: false, ready: false, inbox });
   closeCards(issue.thread);
   closeIssueCards(issue.id);
+  for (const { project, id } of mailboxes()) {
+    if (!managerRef(load(project), id).mail.some((m) => String(m.workIssue) === String(issue.id))) continue;
+    mutate(project, (s) => { const m = managerRef(s, id); m.mail = m.mail.filter((x) => String(x.workIssue) !== String(issue.id)); });
+  }
   leave(home, issue);
 };
 const isHeld = (project, id) => Boolean(load(project).handed?.some((x) => String(x.issue) === String(id)));
@@ -2108,7 +2139,11 @@ function tellHolder(issue, text, state, entry) {
   if (!entry) return holdersOf(issue.id).map((h) => tellHolder(issue, text, h.state, h.entry)).join("");
   const who = `${state.project}/${entry.manager ?? LEAD}`;
   try {
-    const { delivered } = post(state.project, entry.manager ?? LEAD, () => ({ from: "Home", text }));
+    const { delivered } = post(state.project, entry.manager ?? LEAD, (s) => {
+      const manager = managerRef(s, entry.manager ?? LEAD);
+      manager.mail = (manager.mail ?? []).filter((m) => String(m.workIssue) !== String(issue.id));
+      return { from: "Home", text };
+    });
     return delivered ? `\n${who} has been told.` : `\n${who} has not had it yet. It is stored and gets there when it can.`;
   } catch {
     return `\n${who} could NOT be told. Tell them: ${text}`;
@@ -2324,6 +2359,11 @@ const HOME = {
 commands.home = ({ values, positionals: [what, ...words] }) => {
   if (!what) {
     const { sections, titles, ...home } = loadHome();
+    const mail = config.work ? workMail() : [];
+    home.issues = home.issues.map((issue) => {
+      const notices = mail.filter((m) => String(m.workIssue) === String(issue.id)).map(({ project, manager, id }) => ({ project, manager, id }));
+      return notices.length ? { ...issue, held: notices } : issue;
+    });
     return say(JSON.stringify({ ...home, work: config.work ? { ...workTime(), let: workLets() } : null, jiyu: loadJiyu()?.terminal ?? null, sections: sections.map((id) => ({ id, title: titles[id] ?? SECTIONS[id] })) }, null, 2));
   }
   // An approval here counts as the person's, so an agent of a factory can't give one.
@@ -2331,11 +2371,15 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
   if (isWorking()) refuseCaller("Home is the person's and Jiyu's. Use: report, learn, measure or ask.");
   if (values.questions !== undefined && !isJiyu()) refuseCaller("Questions on Home are for Jiyu's say, propose or reply --needs.");
   if (values.questions !== undefined && what === "reply" && !values.needs) refuse("Questions on Home are for Jiyu's say, propose or reply --needs.");
+  if (what === "send") {
+    if (!["person", "jiyu"].includes(processCaller().name)) refuseCaller("Only the person and Jiyu send waiting mail now.");
+    return sendAnyway(words[0]);
+  }
   if (what === "hand") return handOver(words, values);
   if (what === "done") return doneIssue(...words);
   if (what === "hold" || what === "resume") return holdIssue(words[0], what === "hold");
   if (what === "reject") return rejectIssue(words[0]);
-  if (!Object.hasOwn(HOME, what)) refuse(`No "home ${what}". There is: ${Object.keys(HOME).join(", ")}, hand, hold, resume, reject, done.`);
+  if (!Object.hasOwn(HOME, what)) refuse(`No "home ${what}". There is: ${Object.keys(HOME).join(", ")}, hand, send, hold, resume, reject, done.`);
   const result = changeHome((home) => HOME[what](home, words, values));
   if (what === "archive") dropImages();
   if (what === "complete") {
@@ -2346,8 +2390,8 @@ commands.home = ({ values, positionals: [what, ...words] }) => {
   say(typeof result === "string" ? result : result?.say ?? "Home updated.");
 };
 // Gives an accepted issue to a factory or moves one already handed over.
-function finishHandOver(project, manager, told = "") {
-  const sent = post(project, manager, () => ({ from: "Home", text: `there is new work the person approved. Run: ${SELF} status` }));
+function finishHandOver(project, manager, issue, told = "") {
+  const sent = post(project, manager, () => ({ work: true, workIssue: Number(issue), from: "Home", text: `there is new work the person approved. Run: ${SELF} status` }));
   say(`${project} has it. Its manager starts it when it fits the work in hand.${sent.delivered ? "" : `\n${sent.text}`}${told}`);
 }
 function handOver([id, ...words], { project, manager, also, from }) {
@@ -2387,7 +2431,7 @@ function handOver([id, ...words], { project, manager, also, from }) {
   });
   const issue = loadHome().issues.find((x) => String(x.id) === String(id));
   const told = oldHolder ? tellHolder(issue, `Issue ${id} (${nameOf(issue)}) went to ${project}/${nextManager}. Stop work at a safe point, keep its files, start and merge nothing more for it, and tell Jiyu what is left out.`, oldHolder.state, oldHolder.entry) : "";
-  finishHandOver(project, nextManager, told);
+  finishHandOver(project, nextManager, id, told);
 }
 
 // ---- How a factory is doing, in its manager's words: reports, measures of success, and what it learns
@@ -2559,7 +2603,7 @@ function lookupCaller(until) {
 
 function checksCaller(command, args) {
   if (command === "work") return args.positionals[0] === "let";
-  if (command === "home") return [...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer"].includes(args.positionals[0]);
+  if (command === "home") return [...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer", "send"].includes(args.positionals[0]);
   return ["dig", "withdraw", "chat", "allow", "deny", "answer", "tell", "send", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
 }
 function enforceCaller(command, args, found, claimed) {
@@ -2803,16 +2847,16 @@ commands.chat = ({ values, positionals: words }) => {
   if (values.questions !== undefined) refuseCaller("Only a manager asks questions in this chat.");
   const text = short(words.join(" "), 5000, "A message");
   let content, asked;
-  const sent = post(project, id, (s) => {
+  const sent = post(project, id, (s, mail) => {
     content = { text, ...replyTo((s.chat ?? []).filter((m) => m.manager === id), values.to) };
     const manager = managerRef(s, id), holder = id === LEAD ? s : manager, open = holder.question;
     const answers = open && !open.card && open.with !== "jiyu";
     asked = answers ? open : null;
-    chatted(s, id, "person", text, Date.now(), content);
+    chatted(s, id, "person", text, Date.now(), { ...content, mail });
     if (answers) holder.question = null;
-    return fromPerson(`${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${personText(content)}${cardNotice(projectMessages(s, id))}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`);
+    return { work: true, ...fromPerson(`${NEWS} the person ${answers ? "answers your question" : "writes"}:\n${personText(content)}${cardNotice(projectMessages(s, id))}\n\n${answers ? "Does it not settle your question? Then ask again. " : ""}Answer them on Home, if it needs one: ${SELF} chat "..."`) };
   });
-  alsoJiyu(`The person ${asked ? `answered ${project}'s ${titleOf(manager)}, who asked: ${agentText(asked)}\nTheir answer` : `wrote to ${project}'s ${titleOf(manager)}`}: ${personText(content)}`);
+  alsoJiyu(`The person ${asked ? `answered ${project}'s ${titleOf(manager)}, who asked: ${agentText(asked)}\nTheir answer` : `wrote to ${project}'s ${titleOf(manager)}`}: ${personText(content)}${sent.waiting ?? ""}`);
   say(sent.delivered ? "Sent." : sent.text);
 };
 
@@ -3434,7 +3478,16 @@ commands.answer = ({ values, positionals: words }) => {
     mutate(project, settle);
     return say("Cleared.");
   }
-  const sent = post(project, id, (s) => letter(text, settle(s)));
+  const person = !senderName();
+  const sent = post(project, id, (s, mail) => {
+    const content = letter(text, settle(s));
+    if (person) {
+      if (config.work) chatted(s, id, "person", text, Date.now(), { mail });
+      content.work = true;
+    }
+    return content;
+  });
+  if (person && config.work) alsoJiyu(`The person answered ${project}'s question:\n${text}${sent.waiting ?? ""}`);
   say(sent.delivered ? "Sent." : sent.text);
 };
 
@@ -3601,7 +3654,12 @@ commands.status = ({ values }) => {
     const live = liveTerminals();
     return say(JSON.stringify(projects().map((p) => {
       const s = load(p);
-      return { ...s, ...(config.work ? { held: held(p) } : {}), workspace: path.join(WORKSPACES, p), performance: performance(s), tasks: s.tasks.map((t) => ({
+      if (!config.work) for (const manager of [s.manager, ...(s.managers ?? [])]) {
+        if (manager.mail) manager.mail = manager.mail.map(({ work, workIssue, anyway, ...message }) => message);
+      }
+      const waiting = new Set(managersOf(s).flatMap((m) => (m.mail ?? []).filter((x) => config.work && x.work && !wasSent(p, m.id, x)).map((x) => x.id)));
+      const chat = s.chat?.map(({ mail, ...entry }) => ({ ...entry, ...(waiting.has(mail) ? { held: mail } : {}) }));
+      return { ...s, ...(chat ? { chat } : {}), ...(config.work ? { held: held(p) } : {}), workspace: path.join(WORKSPACES, p), performance: performance(s), tasks: s.tasks.map((t) => ({
         ...t, issue: t.issue ?? null, noIssue: t.noIssue ?? null, since: t.since ?? null,
         modelName: t.runs?.at(-1)?.model ?? t.model ?? config.roles[t.role]?.model ?? null,
         manager: ownerOf(t), liveTerminal: live.has(agentOf(t)) ? agentOf(t) : null,
@@ -3733,6 +3791,7 @@ Used by Jiyu
   home                            what the dashboard beside Jiyu holds, as JSON
   home say [text] [--to <at>] [--questions <file|->]
                                   chat with Jiyu on Home; Jiyu can ask a set
+  home send <id>                  send one waiting message now
   home answer <card> --answers <file|->
                                   the person answers the whole set once, as JSON
   home brief <text> | --none      the briefing: a few lines of Markdown
