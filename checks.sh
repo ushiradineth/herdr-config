@@ -35,7 +35,13 @@ const clockFile = path.join(root, 'clock');
 const at = (time) => Date.parse(`2027-01-04T${time}:00+04:00`);
 const setTime = (time) => fs.writeFileSync(clockFile, String(typeof time === 'number' ? time : at(time)));
 setTime('08:00');
-fs.writeFileSync(path.join(root, 'clock.mjs'), `import fs from 'node:fs'; Date.now = () => Number(fs.readFileSync(process.env.TEST_CLOCK, 'utf8'));`);
+// Mail claims use filesystem time: keep their age on the real elapsed clock while wall time is injected.
+fs.writeFileSync(path.join(root, 'clock.mjs'), `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+const realNow=Date.now, stat=fs.statSync;
+Date.now = () => Number(fs.readFileSync(process.env.TEST_CLOCK, 'utf8'));
+fs.statSync = (file,...args) => { const s=stat(file,...args); if(String(file).includes('-claim-')) s.mtimeMs=Date.now()-(realNow()-s.mtimeMs); return s; };
+syncBuiltinESMExports();
+`);
 const executable = (name, text) => fs.writeFileSync(path.join(bin, name), `#!${process.execPath}\n${text}`, { mode: 0o755 });
 const log = path.join(root, 'hc.log'), liveFile = path.join(root, 'live.json');
 const live = (worker = true, manager = true) => file(liveFile, { terminals: [
@@ -44,10 +50,10 @@ const live = (worker = true, manager = true) => file(liveFile, { terminals: [
 ] });
 live();
 executable('hc', `const fs = require('node:fs'); const args = process.argv.slice(2);
-if(args[0]==='send' && args[1]==='worker' && process.env.TEST_BLOCK) { fs.writeFileSync(process.env.TEST_BLOCK,'entered'); while(fs.existsSync(process.env.TEST_BLOCK))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20); }
+if(args[0]==='send' && args[1]===(process.env.TEST_BLOCK_TERMINAL || 'worker') && process.env.TEST_BLOCK) { fs.writeFileSync(process.env.TEST_BLOCK,'entered'); while(fs.existsSync(process.env.TEST_BLOCK))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20); }
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify({args, terminal: process.env.HC_TERMINAL_ID})+'\\n');
 if (args[0] === 'ls') console.log(fs.readFileSync(process.env.TEST_LIVE, 'utf8'));
-else if (args[0] === 'get') console.log(JSON.stringify({state:'live', status:'working', turn:1}));
+else if (args[0] === 'get') console.log(JSON.stringify({state:'live', status:'working', turn:1, pid:Number(process.env.TEST_PARENT)}));
 else if (args[0] === 'run') console.log(JSON.stringify({address:'fresh'}));
 else if (args[0] === 'read') console.log('ready');
 `);
@@ -61,7 +67,7 @@ const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FACTORY_CONFIG
   HC_TERMINAL_ID: 'boss', TEST_PARENT: String(process.pid), TEST_CLOCK: clockFile, TEST_LOG: log, TEST_LIVE: liveFile,
   NODE_OPTIONS: `--import=${path.join(root, 'clock.mjs')}`, TZ: 'Pacific/Honolulu' };
 Object.assign(process.env, env);
-Date.now = () => Number(fs.readFileSync(clockFile, 'utf8'));
+await import(pathToFileURL(path.join(root,'clock.mjs')));
 const module = await import(pathToFileURL(source));
 const stateFile = (p) => path.join(stateDir, p, 'state.json');
 const homeFile = path.join(stateDir, 'home.json');
@@ -366,6 +372,168 @@ try {
   fs.rmSync(path.join(root,'config.local.json'));
   console.log('worktime: invalid settings refused');
 
+  {
+  // Held mail is exercised through CLI storage and the same carry loop as the delivery process.
+  const mail = () => read(stateFile('blog')).manager.mail ?? [];
+  const typed = () => calls().filter(c => c.args[0] === 'send' && c.args[1] === 'boss').map(c => c.args[2]);
+  const chat = (text) => ok('chat','--project','blog',text);
+  reset([]);
+  assert.equal(chat('first'), 'Waits until 15:30.\n');
+  assert.equal(chat('same words'), 'Waits until 15:30.\n');
+  assert.equal(chat('same words'), 'Waits until 15:30.\n');
+  assert.equal(mail().length,3); assert(mail().every(m=>m.work)); assert.equal(typed().length,0);
+  let ids = mail().map(m=>m.id);
+  let visible = JSON.parse(ok('status','--all')).find(s=>s.project==='blog');
+  assert.deepEqual(visible.chat.map(m=>m.held),ids);
+  assert(read(homeFile).news.every(n=>n.includes('Waits until 15:30.')));
+  setTime('08:02'); assert.doesNotMatch(ok('status','--project','blog'),/messages? waits?/);
+  assert.equal(module.carry(),true);assert.equal(module.deliveryPause(),15_000);
+  assert.match(ok('tell','--project','blog','agent notice'),/Sent/);
+  assert.match(ok('send','blog','another notice'),/Sent/);
+  assert.equal(typed().length,2);assert.deepEqual(mail().map(m=>m.id),ids);
+  assert.equal(ok('home','send',ids[1]),'Sent.\n');
+  assert.equal(typed().length,3);assert.match(typed()[2],/same words/);
+  assert.deepEqual(mail().map(m=>m.id),[ids[0],ids[2]]);
+  visible=JSON.parse(ok('status','--all')).find(s=>s.project==='blog');
+  assert.deepEqual(visible.chat.map(m=>m.held),[ids[0],undefined,ids[2]]);
+  const unchanged=fs.readFileSync(stateFile('blog'),'utf8');
+  assert.match(ok('home','send',ids[1]),/already.*sent/);assert.match(ok('home','send','missing'),/No waiting message/);
+  assert.equal(fs.readFileSync(stateFile('blog'),'utf8'),unchanged);
+  ok('work','let','blog','Restore the page');module.carry();
+  assert.equal(mail().length,0);assert.match(typed()[3],/first/);assert.match(typed()[4],/same words/);
+  assert(JSON.parse(ok('status','--all')).find(s=>s.project==='blog').chat.every(m=>!m.held));
+  console.log('heldmail: marking, mixed delivery, middle override, ID links, no-op repeats, let release and slow healthy wait passed');
+
+  reset([]);assert.equal(ok('chat','--project','shop','Work page'),'Sent.\n');
+  assert.equal(typed().length,1);assert.equal(read(stateFile('shop')).manager.mail.length,0);
+
+  // A hold is decided at delivery, including mail stored outside work hours, and sent-file recovery.
+  for (const gone of [false,true]) {
+    reset([]);setTime('07:29');
+    file(liveFile,{terminals:gone?[]:[{address:'boss',status:'blocked',turn:1}]});
+    assert.match(chat('before hours'),/Stored/);assert.equal(mail()[0].work,true);
+    setTime('07:30');assert.equal(module.carry(),true);assert.equal(typed().length,0);
+    assert.equal(module.deliveryPause(),15_000);
+    setTime('15:30');module.carry();
+    assert.equal(mail().length,1);assert.equal(typed().length,0);live(false,true);module.carry();
+    assert.equal(mail().length,0);assert.equal(typed().length,1);
+  }
+  reset([]);chat('blocked override');ids=mail().map(m=>m.id);
+  file(liveFile,{terminals:[{address:'boss',status:'blocked',turn:1}]});
+  assert.match(ok('home','send',ids[0]),/Stored/);assert.equal(mail()[0].anyway,true);
+  setTime('15:30');module.carry();assert.equal(typed().length,0);
+  assert.equal(JSON.parse(ok('status','--all')).find(s=>s.project==='blog').chat[0].held,ids[0]);
+  live(false,true);module.carry();assert.equal(typed().length,1);
+  assert.equal(JSON.parse(ok('status','--all')).find(s=>s.project==='blog').chat[0].held,undefined);
+
+  reset([]);chat('already typed');
+  fs.writeFileSync(`${stateDir}-sent-blog.manager`,mail()[0].id);
+  module.carry();assert.equal(mail().length,0);assert.equal(typed().length,0);
+  console.log('heldmail: hold begins/ends while blocked or absent; sent-file recovery never types twice passed');
+
+  reset([]);change('blog',s=>s.question={text:'Which page?',at:1});
+  assert.equal(ok('answer','--project','blog','The blog page'),'Waits until 15:30.\n');
+  assert.equal(read(stateFile('blog')).question,null);assert.equal(mail()[0].work,true);
+  const card='11111111-2222-3333-4444-555555555555', answers=path.join(root,'answers.json');
+  file(answers,{page:{text:'Use the front page'}});
+  change('blog',s=>s.chat.push({by:'manager',manager:'manager',at:2,text:'Choose a page',card,questions:[{id:'page',question:'Which page?'}]}));
+  assert.equal(ok('home','answer',card,'--answers',answers),'Waits until 15:30.\n');
+  assert(read(stateFile('blog')).chat.find(m=>m.card===card).answeredAt);
+  assert.equal(mail().length,2);assert(mail().every(m=>m.work));
+  assert.notEqual(cli('home','answer',card,'--answers',answers).status,0);
+  assert.match(cli('withdraw',card).stderr,/Only the card's owner/);
+  // Test a manager's withdrawal through a faithful process ancestry, rather than a claimed env id.
+  const originalPs=fs.readFileSync(path.join(bin,'ps'),'utf8');
+  executable('ps',`const a=process.argv.slice(2);if(a.includes('-axo')) console.log(process.ppid+' '+process.env.TEST_PARENT+' node\\n'+process.env.TEST_PARENT+' 1 claude');else console.log('factory jiyu deliver');`);
+  file(liveFile,{terminals:[{address:'boss',status:'idle',turn:1,pid:process.pid,agentProgram:true}]});
+  assert.match(cli('withdraw',card,'--project','blog').stderr,/No matching open card/);
+  assert.notEqual(cli('home','send',mail()[0].id).status,0);
+  file(liveFile,{terminals:[{address:'helper',status:'idle',turn:1,pid:process.pid,agentProgram:true}]});
+  const unrelated=spawnSync(process.execPath,[source,'home','send',mail()[0].id],{env:{...env,HC_TERMINAL_ID:'helper'},encoding:'utf8',timeout:15_000});
+  assert.notEqual(unrelated.status,0);assert.match(unrelated.stderr,/Only the person and Jiyu/);
+  fs.writeFileSync(path.join(bin,'ps'),originalPs);live(false,true);
+  setTime('15:30');module.carry();assert.equal(typed().length,2);
+  console.log('heldmail: plain/card answers close immediately; answered-card withdrawal and manager send-now are refused passed');
+
+  reset([]);chat('receipt');chat('override');ids=mail().map(m=>m.id);
+  fs.writeFileSync(`${stateDir}-sent-blog.manager`,ids[0]);
+  ok('home','send',ids[1]);assert.equal(mail().length,0);assert.equal(typed().length,1);assert.match(typed()[0],/override/);
+
+  // Jiyu is exempt, both as recipient and as sender; accepting and new issues ring as usual.
+  reset([]);file(path.join(stateDir,'jiyu.json'),{terminal:'jiyu',session:'test'});
+  file(liveFile,{terminals:[{address:'jiyu',status:'idle',turn:1},{address:'boss',status:'idle',turn:1}]});
+  ok('home','say','Hello Jiyu');module.carry();
+  assert(calls().some(c=>c.args[0]==='send'&&c.args[1]==='jiyu'&&c.args[2].includes('Hello Jiyu')));
+  ok('home','issue','Another blog page');module.carry();
+  assert(calls().some(c=>c.args[0]==='send'&&c.args[1]==='jiyu'&&c.args[2].includes('Another blog page')));
+  home(h=>h.issues[1].status='review');ok('home','accept','2');assert.equal(read(homeFile).issues[1].status,'waiting');
+  const personPs=fs.readFileSync(path.join(bin,'ps'),'utf8');
+  executable('ps',`const a=process.argv.slice(2);if(a.includes('-axo')) console.log(process.ppid+' '+process.env.TEST_PARENT+' node\\n'+process.env.TEST_PARENT+' 1 claude');else console.log('factory jiyu deliver');`);
+  file(liveFile,{terminals:[{address:'jiyu',status:'idle',turn:1,pid:process.pid,agentProgram:true},{address:'boss',status:'idle',turn:1}]});
+  const agentCli=(...args)=>spawnSync(process.execPath,[source,...args],{env:{...env,HC_TERMINAL_ID:'jiyu'},encoding:'utf8',timeout:15_000});
+  assert.equal(agentCli('answer','--project','blog','From Jiyu').stdout,'Sent.\n');
+  assert.equal(mail().length,0);assert.match(typed().at(-1),/^From Jiyu:/);
+  fs.writeFileSync(path.join(bin,'ps'),personPs);chat('Let Jiyu send this');
+  const jiyuMail=mail()[0].id;
+  executable('ps',`const a=process.argv.slice(2);if(a.includes('-axo')) console.log(process.ppid+' '+process.env.TEST_PARENT+' node\\n'+process.env.TEST_PARENT+' 1 claude');else console.log('factory jiyu deliver');`);
+  assert.equal(agentCli('home','send',jiyuMail).status,0);assert.equal(mail().length,0);
+  fs.writeFileSync(path.join(bin,'ps'),personPs);fs.rmSync(path.join(stateDir,'jiyu.json'));
+  console.log('heldmail: older sent receipt plus targeted override; Jiyu inbox, new/accepted issues, answers and send-now passed');
+
+  // New handovers wait; every stop removes only the issue notice, preserving the person's chat.
+  for(const action of ['hold','reject','done','complete','report','move']) {
+    reset([]);home(h=>{h.issues[1].status='waiting';});change('blog',s=>s.handed=[]);
+    assert.match(ok('home','hand','2','--project','blog','Build the blog'),/Waits until 15:30/);
+    const notice=mail()[0];assert.equal(notice.work,true);assert.equal(notice.workIssue,2);
+    assert.deepEqual(JSON.parse(ok('home')).issues.find(i=>i.id===2).held,[{project:'blog',manager:'manager',id:notice.id}]);
+    chat('Keep these words');
+    if(action==='reject')ok('home','hold','2');
+    if(action==='move')ok('home','hand','2','--project','shop','Move the blog');
+    else if(action==='report')ok('report','win','Blog finished','--issue','2','--project','blog');
+    else ok('home',action,'2',...(action==='complete'?['Finished the blog']:[]));
+    assert.equal(mail().some(m=>m.workIssue===2),false,action);
+    assert.equal(mail().filter(m=>m.work).length,1,action);assert.match(mail().find(m=>m.work).text,/Keep these words/);
+    assert.equal(JSON.parse(ok('home')).issues.find(i=>i.id===2).held,undefined,action);
+    assert.equal(typed().length>0,action!=='report',action);assert.equal(typed().filter(t=>t.includes('there is new work')).length,action==='move'?1:0,action);
+  }
+  console.log('heldmail: handover notices, all stop transitions and movement cancel notices but preserve chat passed');
+
+  // Mail retains the existing finished-project and retired-manager behavior.
+  reset([]);change('blog',s=>s.status='finished');assert.equal(chat('finished project'),'Waits until 15:30.\n');
+  setTime('15:30');module.carry();assert.equal(typed().length,1);
+  reset([]);change('blog',s=>s.managers=[{id:'editor',title:'Editor',terminal:'editor',mail:[]}]);
+  assert.equal(ok('chat','--project','blog','--manager','editor','For the editor'),'Waits until 15:30.\n');
+  const editorMail=read(stateFile('blog')).managers[0].mail[0].id;
+  ok('retire','editor','--project','blog');
+  assert.equal(JSON.parse(ok('status','--all')).find(s=>s.project==='blog').chat[0].held,editorMail);
+  setTime('15:30');module.carry();assert.equal(typed().length,1);assert.match(typed()[0],/retired since/);
+
+  reset([]);chat('one');chat('two');chat('three');ids=mail().map(m=>m.id);
+  const cliAsync=(...args)=>new Promise((resolve,reject)=>{const p=spawn(process.execPath,[source,...args],{env,stdio:'ignore'});p.on('error',reject);p.on('exit',c=>c===0?resolve():reject(new Error('CLI exit '+c)));});
+  await Promise.all([cliAsync('home','send',ids[1]),cliAsync('home','send',ids[1])]);
+  assert.equal(typed().length,1);assert.match(typed()[0],/two/);
+  setTime('15:30');await Promise.all([runCarry(),runCarry()]);
+  assert.equal(typed().length,3);assert.match(typed()[1],/one/);assert.match(typed()[2],/three/);
+
+  // A message already inside hc send completes if work hours start during typing.
+  reset([]);setTime('07:29');file(liveFile,{terminals:[{address:'boss',status:'blocked',turn:1}]});chat('in flight');live(false,true);
+  const flight=spawn(process.execPath,[runner],{env:{...env,TEST_BLOCK:block,TEST_BLOCK_TERMINAL:'boss'},stdio:'ignore'});
+  const flightExit=new Promise(r=>flight.once('exit',r));
+  await until(()=>fs.existsSync(block));setTime('07:30');fs.rmSync(block);assert.equal(await flightExit,0);
+  module.carry();assert.equal(typed().length,1);assert.equal(mail().length,0);
+
+  // Kill/restart the actual delivery process while only mail is held.
+  reset([]);chat('after restart');await until(()=>calls().some(c=>c.args[0]==='delivery-skipped'));
+  fs.rmSync(`${stateDir}-deliver.lock`);
+  const mailDelivery=spawn(process.execPath,[source,'jiyu','deliver'],{env,stdio:'ignore'});
+  const mailExit=new Promise(r=>mailDelivery.once('exit',r));
+  await until(()=>fs.existsSync(`${stateDir}-deliver.lock`)&&Number(fs.readFileSync(`${stateDir}-deliver.lock`,'utf8'))===mailDelivery.pid);
+  mailDelivery.kill('SIGKILL');await mailExit;
+  setTime('15:30');ok('status','--project','blog');await until(()=>mail().length===0);
+  assert.equal(typed().length,1);await until(()=>!fs.existsSync(`${stateDir}-deliver.lock`));
+  console.log('heldmail: finished/retired managers, simultaneous overrides/deliveries, in-flight boundary and real delivery restart passed');
+
+  }
   reset(); const plain={...config}; delete plain.work; file(configFile,plain);
   assert.equal(JSON.parse(ok('home')).work,null);
   assert.equal(Object.hasOwn(JSON.parse(ok('status','--all'))[0],'held'),false);
@@ -374,14 +542,36 @@ try {
   const baseline=spawnSync('git',['show','main:factory/factory.mjs'],{encoding:'utf8'});
   assert.equal(baseline.status,0,baseline.stderr);
   const before=path.join(root,'before.mjs');fs.writeFileSync(before,baseline.stdout);
+  // Compare command output, actual typed text and public status without a work setting.
+  for(const blocked of [false,true]) for(const args of [
+    ['chat','--project','blog','A page'],['answer','--project','blog','The page'],
+    ['tell','--project','blog','Notice'],['send','blog','Notice'],
+    ['home','hand','2','--project','blog','Build the blog'],
+    ['home','answer','11111111-2222-3333-4444-555555555555','--answers',path.join(root,'plain-answers.json')],
+  ]) {
+    const outcomes=[];
+    for(const version of [before,source]) {
+      reset([]);home(h=>h.issues[1].status='waiting');change('blog',s=>{
+        s.handed=[];s.chat=[{by:'manager',manager:'manager',text:'Which page?',at:1,card:'11111111-2222-3333-4444-555555555555',questions:[{id:'page',question:'Which page?'}]}];
+      });
+      file(path.join(root,'plain-answers.json'),{page:{text:'The front page'}});
+      if(blocked)file(liveFile,{terminals:[{address:'boss',status:'blocked',turn:1}]});
+      const r=spawnSync(process.execPath,[version,...args],{env,encoding:'utf8',timeout:15_000});
+      const status=spawnSync(process.execPath,[version,'status','--all'],{env,encoding:'utf8',timeout:15_000});
+      outcomes.push({code:r.status,out:r.stdout,err:r.stderr,typed:calls().filter(c=>c.args[0]==='send').map(c=>c.args),
+        status:JSON.parse(status.stdout.replace(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/g,'mail-id'))});
+    }
+    assert.deepEqual(outcomes[1],outcomes[0],`${blocked?'blocked':'ready'} ${args.join(' ')}`);
+  }
+  reset([]);
   for(const args of [['config'],['limits','--project','blog'],['status','--project','blog'],['status','--all'],['wait','--project','blog']]) {
     const old=spawnSync(process.execPath,[before,...args],{env,encoding:'utf8',timeout:15_000}), now=cli(...args);
     assert.equal(now.status,old.status);assert.equal(now.stdout,old.stdout,args.join(' '));assert.equal(now.stderr,old.stderr);
   }
   const oldHome=spawnSync(process.execPath,[before,'home'],{env,encoding:'utf8'});
   const newHome=JSON.parse(ok('home'));assert.equal(newHome.work,null);delete newHome.work;
-  assert.deepEqual(newHome,JSON.parse(oldHome.stdout));
-  console.log('worktime: absent setting matches main byte for byte; Home adds the required work:null field');
+  const baselineHome=JSON.parse(oldHome.stdout);delete baselineHome.work;assert.deepEqual(newHome,baselineHome);
+  console.log('heldmail: absent setting matches main output and typed text; random mail IDs normalized in queued status');
   } else console.log('worktime: absent setting invariants passed; byte comparison needs Git history and runs in the checkout');
 } finally {
   fs.rmSync(root,{recursive:true,force:true});
