@@ -263,11 +263,26 @@ The person's words arrive as their own message, starting `From Home: the person`
 with whose they are, such as `From shop's manager:` or `From Jiyu:`. None carries an `<hc from>`
 tag.
 
+During work hours, the person's chat, plain answers and card answers to other projects' managers,
+and notices handing issues to them, wait until work ends. The command says `Waits until 15:30.`
+using the configured zone; a card counts as answered immediately. Mail is marked by kind when
+stored, so a hold also applies to messages that were already waiting. Other mail, including `tell`,
+`send`, reports and notices stopping work, goes past these messages. Jiyu's messages and inbox
+continue as usual. A message already being typed finishes.
+
+`factory status --all` adds `held: "<mail id>"` to waiting chat entries. `factory home` adds
+`held: [{project, manager, id}]` to issues whose handover notices wait. The person or Jiyu can run
+`factory home send <id>` to send just that message now; repeating it cannot send it twice. If the
+manager is blocked or absent, it stays stored with that exception. Stopping an issue or moving it
+away removes its waiting handover notice and keeps the person's words. Letting the project through
+or ending the hold releases the remaining messages in order, one at a time.
+
 The process that delivers Jiyu's news also delivers this mail. It tries every few seconds while a
-running agent has something waiting, then ends; any `factory` command starts it again.
-`factory status` and `overview` show mail that has waited more than a minute. Delivery is at least
-once: a process killed between `hc send` and saving the state sends that message again. Messages
-from workers and reviewers are not kept.
+running agent has something waiting, then ends; any `factory` command starts it again. Held mail
+keeps it alive with a 15-second pause, including when the manager is absent. `factory status` and
+`overview` show mail that has waited more than a minute, excluding mail held for work hours.
+Delivery is at least once: a process killed between `hc send` and saving the state sends that
+message again. Messages from workers and reviewers are not kept.
 
 ## Who is calling
 
