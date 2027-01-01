@@ -593,3 +593,61 @@ report('edge case: stopped lead without a source pane still has a project chat a
   assert.equal(page.message.value(),'');
   console.log('PASS Factory page: questions, message row, recipient selection and Stop all agents preserved');
 }
+
+// What the real app does: a copy's props come only from props(), and a selection takes effect after the call.
+{
+  const W = await world();
+  const { byId, find } = await import('./world.mjs');
+  const shared = key => JSON.parse(W.shared.get(key) ?? 'null');
+  const open = async (verb, id) => { await command(`${verb}/${id}`); await settle(); };
+  await open('project', 'shop/manager');
+  assert.ok(byId(W.headerTree, 'home-chat-terminal'));
+  for (const tree of [W.headerTree, W.chatTree]) assert.ok(!byId(tree, 'factory-home'), 'a part drew the whole of Home');
+  assert.ok(!byId(W.drawn(() => W.dashboard.render(W.dashboard.cx)), 'home-thread-shop/manager'));
+  assert.equal(W.board.follow, true);
+  assert.ok(!byId(W.boardTree, 'send'), 'the follow board drew the message row');
+  console.log('PASS parts: header, conversation, dashboard and follow board draw from their layout props');
+
+  const shows = (id, mode) => {
+    const project = id.split('/')[0];
+    assert.equal(W.stack, 'project', `${mode} ${id}`);
+    assert.equal(W.active.space, `sp-${project}`);
+    assert.equal(W.focused().tab, project === 'shop' ? 'proj' : 'blog');
+    assert.equal(find(W.layout, 'project-mode').active, mode);
+    assert.equal(shared('factory.project').chat, id);
+    assert.equal(W.board.current().project, project);
+    if (mode === 'project-terminal') assert.equal(W.focused().agent, `m-${project}`);
+  };
+  for (const [verb, mode] of [['project', 'project-chat'], ['code', 'project-terminal']]) {
+    for (const id of ['shop/manager', 'blog/manager', 'shop/manager', 'blog/manager', 'blog/manager']) {
+      const from = W.commandArgs.length;
+      await open(verb, id);
+      shows(id, mode);
+      assert.ok(!W.commandArgs.slice(from).some(([name, args]) => name === 'layout.select' && args.child === 'work'), `left the page for ${id}`);
+    }
+  }
+  console.log('PASS late selects: two projects in turn and back, and one twice, in chat and Claude Code');
+
+  // The person picks another tab once the page is there.
+  W.active.space = 'sp-shop'; W.tabIn['sp-shop'] = 'design';
+  await settle();
+  assert.equal(W.stack, 'work'); assert.equal(W.focused().tab, 'design');
+  console.log('PASS late selects: a tab picked after arriving still leaves the page');
+
+  // The wanted tab goes before it is reached.
+  await open('project', 'shop/manager');
+  const blog = W.tabs.blog;
+  await W.turn(() => W.pending.push(['factory-status.project/blog/manager']));
+  assert.ok(W.late.length, 'the selects are still on their way');
+  delete W.tabs.blog;
+  W.late.splice(0, W.late.length, ...W.late.filter(([name, args]) => name !== 'tab.select' && args.id !== 'sp-blog'));
+  const from = W.commandArgs.length;
+  await settle();
+  assert.equal(W.stack, 'project');
+  assert.ok(W.commandArgs.length - from < 10, 'commands repeat');
+  W.tabs.blog = blog;
+  W.active.space = 'sp-shop'; W.tabIn['sp-shop'] = 'design';
+  await settle();
+  assert.equal(W.stack, 'work'); assert.equal(W.focused().tab, 'design');
+  console.log('PASS late selects: a wanted tab closed on the way loops nothing, and leaving still works');
+}

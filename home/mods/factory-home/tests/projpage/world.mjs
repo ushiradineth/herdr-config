@@ -125,22 +125,38 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
     W.drawing = true;
     try { return render(); } finally { W.drawing = before; }
   };
+  // Each copy of a mod reads its own layout props, and only from props().
+  const as = (view, run) => {
+    const before = W.part;
+    W.part = view.part;
+    try { return run(); } finally { W.part = before; }
+  };
+  const drawOne = (view) => view && as(view, () => view.render(view.cx));
   W.draw = () => {
     if (W.drawing) return;
     W.drawn(() => {
-      W.status?.render(W.status.cx);
-      if (W.board) { W.part = find(W.layout, "project-board").content.props; W.boardTree = W.board.render(W.board.cx); W.part = {}; }
-      if (W.conversation) W.chatTree = W.conversation.render(W.conversation.cx);
-      W.headerTree = W.header?.render(W.header.cx);
-      if (W.home) { W.tree = W.home.render(W.home.cx); if (W.visible()) W.frames.push(centerOf(W.tree)); }
+      drawOne(W.status);
+      W.boardTree = drawOne(W.board);
+      W.chatTree = drawOne(W.conversation);
+      W.headerTree = drawOne(W.header);
+      if (W.home) { W.tree = drawOne(W.home); if (W.visible()) W.frames.push(centerOf(W.tree)); }
     });
   };
+  // Herdr makes a selection later than the call, so a tick of a mod can still see what was there. What is
+  // run after a selection waits behind it, in order.
+  const LATE = ["space.select", "tab.select", "layout.select"];
+  W.late = [];
+  const land = () => { for (const command of W.late.splice(0)) { apply(command); W.draw(); } };
   const flush = async () => {
     for (let i = 0; i < 50; i++) {
       await new Promise((r) => setImmediate(r));
       if (!W.pending.length) return;
       const next = W.pending.shift();
-      apply(next);
+      if (W.late.length || LATE.includes(next[0])) {
+        // A tick of the bottom line, every 100 ms, comes first.
+        if (!W.late.length) W.timers.push({ at: W.time + 101, fn: land, cx: {} });
+        W.late.push(next);
+      } else apply(next);
       W.draw();
     }
     throw new Error("commands never stop");
@@ -151,7 +167,13 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
     cx.timer = { after: (ms, fn) => { reads("cx.timer.after"); W.timers.push({ at: W.time + ms, fn, cx }); }, every: (ms, fn) => { reads("cx.timer.every"); W.timers.push({ at: W.time + ms, fn, cx, every: ms }); } };
     return cx;
   };
-  const mount = (Class, props = {}) => { W.part = props; const view = new Class(); view.cx = context(); view.init(props, view.cx); W.part = {}; return view; };
+  const mount = (Class, props = {}) => {
+    const view = new Class();
+    view.part = props;
+    view.cx = context();
+    as(view, () => view.init({}, view.cx));
+    return view;
+  };
   W.mount = mount;
   W.sidebar = new Sidebar();
   W.mountHome = () => { W.home = mount(FactoryHome); };

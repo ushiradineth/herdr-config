@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
-import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, settings, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { appHome, checking, exec, focused, home, layout, panes, readTextFile, props, run, shared, setShared, settings, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { showAgent, managersOf, centerShows, showWork, chatFolder, find as findNode, projectManager } from "./where.js";
 import { drafts, loadDrafts, saveDrafts } from "./drafts.js";
 import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
@@ -128,7 +128,7 @@ const isDue = ({ due, timed }) => due !== null && Date.now() >= (timed ? due : d
 
 export default class FactoryHome extends View {
   init(_props, cx) {
-    this.surface = _props ?? {};
+    this.surface = props() ?? {};
     if (this.surface.header) return;
     this.projects = null;
     this.page = null; // what `factory home` holds
