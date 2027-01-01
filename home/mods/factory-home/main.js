@@ -1151,8 +1151,12 @@ export default class FactoryHome extends View {
             target.openFolder = false;
           }
           if (target.terminal) {
-            if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab || zoomed || centerShows() !== "work") showAgent(target.terminal, { terminal: true });
-            else ready = true;
+            if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab || zoomed || centerShows() !== "work") {
+              if (!zoomed || Date.now() - state.lastZoom > 500) {
+                showAgent(target.terminal, { terminal: true });
+                if (zoomed) state.lastZoom = Date.now();
+              }
+            } else ready = true;
           } else if (!pane.zoomed && all.filter((p) => p.tab === pane.tab).length > 1) {
             // Prepare Home before selecting its tab, so the dashboard never flashes on the way back.
             if (Date.now() - state.lastZoom > 500) {
