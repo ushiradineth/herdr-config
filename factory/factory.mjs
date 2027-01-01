@@ -163,6 +163,12 @@ function questionMessage(words, values, max, what = "A message") {
   return { text: [intro, questionLines(questions)].filter(Boolean).join("\n"), introduction: intro, questions, card: randomUUID() };
 }
 const openCards = (messages) => [...new Map(messages.filter((m) => m?.card && !m.closedAt && !m.answeredAt).map((m) => [m.card, m])).values()];
+export function refuseOpenCard(messages) {
+  const card = openCards(messages).find((m) => m.with !== "jiyu");
+  if (!card) return;
+  const question = card.questions?.[0]?.question ?? card.text;
+  refuse(`Your card is still open: "${question}" (id ${card.card}). Put all questions into one card after ${SELF} withdraw ${card.card}, or wait for the answer.`);
+}
 const cardNotice = (messages) => {
   const cards = openCards(messages).filter((m) => m.with !== "jiyu");
   return cards.length ? `\n\n${cards.map((m) => `Your card is still open. If this answers it: ${SELF} withdraw ${m.card}${m.questions.some((q) => q.approval) ? ". Only an answer in the card is a yes." : ""}`).join("\n")}` : "";
@@ -2063,7 +2069,7 @@ function issueOf(home, id, ...allowed) {
 }
 const write = (issue, by, words, values = {}) => {
   const message = { by, ...questionMessage(words, values, by === "person" ? 5000 : 1000), ...replyTo([issue, ...issue.thread], values.to), at: Date.now() };
-  if (message.card) closeCards(issue.thread);
+  if (message.card && by === "jiyu") refuseOpenCard(issue.thread.filter((m) => m.by === "jiyu"));
   issue.thread.push(message);
   return message;
 };
@@ -2185,7 +2191,7 @@ const HOME = {
   say: (home, words, values) => {
     const by = isJiyu() ? "jiyu" : "person";
     const content = { ...questionMessage(words, values, by === "jiyu" ? 2000 : 5000), ...replyTo(home.chat, values.to) };
-    if (content.card) closeCards(home.chat);
+    if (content.card && by === "jiyu") refuseOpenCard(home.chat.filter((m) => m.by === "jiyu"));
     const message = { by, ...content, at: Math.max(Date.now(), (home.chat.at(-1)?.at ?? 0) + 1) };
     home.chat = [...home.chat, message].slice(-200);
     if (by === "person") { home.mail.push(message); return { ring: true }; }
@@ -2786,9 +2792,7 @@ commands.chat = ({ values, positionals: words }) => {
     const content = questionMessage(words, values, 2000), { text } = content;
     mutate(project, (s) => {
       if (content.card) {
-        closeCards(projectMessages(s, id).filter((m) => m.with !== "jiyu"));
-        const holder = id === LEAD ? s : managerRef(s, id);
-        if (holder.question?.card && holder.question.with !== "jiyu") holder.question = null;
+        refuseOpenCard(projectMessages(s, id));
       }
       chatted(s, id, "manager", text, Date.now(), content);
     });

@@ -38,22 +38,23 @@ setTime('08:00');
 fs.writeFileSync(path.join(root, 'clock.mjs'), `import fs from 'node:fs'; Date.now = () => Number(fs.readFileSync(process.env.TEST_CLOCK, 'utf8'));`);
 const executable = (name, text) => fs.writeFileSync(path.join(bin, name), `#!${process.execPath}\n${text}`, { mode: 0o755 });
 const log = path.join(root, 'hc.log'), liveFile = path.join(root, 'live.json');
-const live = (worker = true, manager = true) => file(liveFile, { terminals: [
+const live = (worker = true, manager = true, jiyu = false) => file(liveFile, { terminals: [
   ...(manager ? [{ address: 'boss', status: 'idle', turn: 1 }] : []),
   ...(worker ? [{ address: 'worker', status: 'idle', turn: 1 }] : []),
+  ...(jiyu ? [{ address: 'jiyu', status: 'idle', turn: 1 }] : []),
 ] });
 live();
 executable('hc', `const fs = require('node:fs'); const args = process.argv.slice(2);
 if(args[0]==='send' && args[1]==='worker' && process.env.TEST_BLOCK) { fs.writeFileSync(process.env.TEST_BLOCK,'entered'); while(fs.existsSync(process.env.TEST_BLOCK))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20); }
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify({args, terminal: process.env.HC_TERMINAL_ID})+'\\n');
-if (args[0] === 'ls') console.log(fs.readFileSync(process.env.TEST_LIVE, 'utf8'));
-else if (args[0] === 'get') console.log(JSON.stringify({state:'live', status:'working', turn:1}));
+if (args[0] === 'ls') { const live = JSON.parse(fs.readFileSync(process.env.TEST_LIVE, 'utf8')); if (process.env.TEST_AGENT_CALLER) { const caller = live.terminals.find(t => t.address === process.env.HC_TERMINAL_ID); if (caller) caller.agent = process.env.TEST_AGENT_CALLER; } console.log(JSON.stringify(live)); }
+else if (args[0] === 'get') console.log(JSON.stringify({state:'live', status:'working', turn:1, pid:process.ppid}));
 else if (args[0] === 'run') console.log(JSON.stringify({address:'fresh'}));
 else if (args[0] === 'read') console.log('ready');
 `);
 // Automatic delivery children see an existing delivery. Explicit test deliveries remove its lock.
 executable('ps', `const args=process.argv.slice(2);
-if (args.includes('-axo')) console.log(process.ppid+' '+process.env.TEST_PARENT+' node\\n'+process.env.TEST_PARENT+' 1 /Applications/Herdr.app/Contents/MacOS/Herdr');
+if (args.includes('-axo')) console.log(process.ppid+' '+process.env.TEST_PARENT+' '+(process.env.TEST_AGENT_CALLER||'node')+'\\n'+process.env.TEST_PARENT+' 1 '+(process.env.TEST_AGENT_CALLER?'node':'/Applications/Herdr.app/Contents/MacOS/Herdr'));
 else if (args.includes('-p')) { const pid=Number(args[args.indexOf('-p')+1]); try { if(pid!==1)process.kill(pid,0); else require('node:fs').appendFileSync(process.env.TEST_LOG,JSON.stringify({args:['delivery-skipped']})+'\\n'); console.log('factory jiyu deliver'); } catch {} }
 `);
 const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, FACTORY_CONFIG: configFile, CODEX_HOME: path.join(root, 'codex'),
@@ -80,10 +81,49 @@ const reset = (tasks = [task()]) => {
 const change = (p, fn) => { const s = read(stateFile(p)); fn(s); file(stateFile(p), s); };
 const home = (fn) => { const h = read(homeFile); fn(h); file(homeFile, h); };
 const cli = (...args) => spawnSync(process.execPath, [source, ...args], { env, encoding: 'utf8', timeout: 15_000 });
+const agentCli = (terminal, ...args) => spawnSync(process.execPath, [source, ...args], { env: { ...env, HC_TERMINAL_ID: terminal, TEST_AGENT_CALLER: 'claude' }, encoding: 'utf8', timeout: 15_000 });
 const ok = (...args) => { const r = cli(...args); assert.equal(r.status, 0, r.stderr || r.stdout); return r.stdout; };
 const calls = () => fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
 const saved = () => read(stateFile('blog')).tasks[0];
 try {
+  const questionFile = path.join(root, 'questions.json'), answersFile = path.join(root, 'answers.json');
+  file(questionFile, [{ id: 'shop', question: 'What should the shop launch this week?' }]);
+  file(answersFile, { shop: { text: 'The new checkout.' } });
+  const seedManagerCard = ({ withJiyu = false, issueId, answeredAt, closedAt } = {}) => change('shop', s => {
+    const card = { by: 'manager', manager: 'manager', card: 'shop-card-1234', questions: [{ id: 'shop', question: 'What should the shop launch this week?' }], text: 'What should the shop launch this week?', at: 10,
+      ...(withJiyu ? { with: 'jiyu' } : {}), ...(issueId ? { issue: issueId } : {}), ...(answeredAt ? { answeredAt } : {}), ...(closedAt ? { closedAt } : {}) };
+    s.chat = [card]; s.question = { ...card };
+  });
+  const seedIssueCard = issueId => home(h => h.issues.find(x => x.id === issueId).thread.push({ by: 'jiyu', card: `issue-card-${issueId}-1234`, questions: [{ id: 'shop', question: 'What should the shop launch this week?' }], text: 'What should the shop launch this week?', at: 10 }));
+  const jiyu = () => { live(true, true, true); file(path.join(stateDir, 'jiyu.json'), { terminal: 'jiyu' }); };
+  const newManagerCard = s => assert.ok(s.shop.chat.some(m => m.by === 'manager' && m.card && m.card !== 'shop-card-1234'));
+  const stateSnapshot = () => ({ shop: read(stateFile('shop')), blog: read(stateFile('blog')), home: read(homeFile) });
+  const cardCases = [
+    { name: 'manager sends with no open card', terminal: 'boss', args: () => ['chat','--project','shop','--questions',questionFile], sent: true, verify:s => assert.ok(s.shop.chat[0].card) },
+    { name: 'Jiyu Home first card sends', setup: jiyu, terminal:'jiyu', args:() => ['home','say','First question','--questions',questionFile], sent:true, verify:s => assert.ok(s.home.chat[0].card) },
+    { name: 'manager second card refuses unchanged', setup: () => seedManagerCard(), terminal: 'boss', args: () => ['chat','--project','shop','--questions',questionFile], sent: false, unchanged: true, error: /What should the shop launch this week\?.*shop-card-1234/s },
+    { name: 'Jiyu Home second card refuses unchanged', setup: () => { jiyu(); home(h => (h.chat??=[]).push({ by:'jiyu', card:'home-card-1234', questions:[{ id:'shop', question:'What should the shop launch this week?' }], text:'What should the shop launch this week?', at:10 })); }, terminal:'jiyu', args:() => ['home','say','Another question','--questions',questionFile], sent:false, unchanged:true, error:/What should the shop launch this week\?.*home-card-1234/s },
+    { name: 'Jiyu reply card refuses in same thread', setup:() => { jiyu(); seedIssueCard(2); }, terminal:'jiyu', args:() => ['home','reply','2','Another question','--needs','--questions',questionFile], sent:false, unchanged:true },
+    { name: 'Jiyu proposal card refuses in same thread', setup:() => { jiyu(); home(h => h.issues[0].status='jiyu'); seedIssueCard(1); }, terminal:'jiyu', args:() => ['home','propose','1','Another question','--questions',questionFile], sent:false, unchanged:true },
+    { name: 'Jiyu reply sends when card is in another thread', setup:() => { jiyu(); seedIssueCard(2); }, terminal:'jiyu', args:() => ['home','reply','1','Separate issue question','--needs','--questions',questionFile], sent:true, verify:s => assert.ok(s.home.issues[0].thread.at(-1).card) },
+    { name: 'Jiyu proposal sends with open Home card', setup:() => { jiyu(); home(h => { h.issues[0].status='jiyu'; (h.chat??=[]).push({ by:'jiyu', card:'home-card-5678', questions:[{ id:'shop', question:'Home question?' }], text:'Home question?', at:10 }); }); }, terminal:'jiyu', args:() => ['home','propose','1','Issue question','--questions',questionFile], sent:true, verify:s => assert.ok(s.home.issues[0].thread.at(-1).card) },
+    { name: 'manager sends when card is with Jiyu', setup:() => seedManagerCard({ withJiyu:true }), terminal:'boss', args:() => ['chat','--project','shop','--questions',questionFile], sent:true, verify:s => { assert.equal(s.shop.chat[0].closedAt,undefined); newManagerCard(s); } },
+    { name: 'manager sends after card answer', setup:() => { seedManagerCard(); const r=cli('home','answer','shop-card-1234','--answers',answersFile); assert.equal(r.status,0,r.stderr); }, terminal:'boss', args:() => ['chat','--project','shop','--questions',questionFile], sent:true, verify:s => { assert.ok(s.shop.chat.find(m => m.card === 'shop-card-1234').answeredAt); newManagerCard(s); } },
+    { name: 'manager sends after named withdrawal', setup:() => { seedManagerCard(); const r=agentCli('boss','withdraw','shop-card-1234','--project','shop'); assert.equal(r.status,0,r.stderr); }, terminal:'boss', args:() => ['chat','--project','shop','--questions',questionFile], sent:true, verify:s => { assert.ok(s.shop.chat.find(m => m.card === 'shop-card-1234').closedAt); newManagerCard(s); } },
+    { name: 'manager sends after issue closes linked card', setup:() => { seedManagerCard({ issueId:1 }); const r=cli('home','done','1'); assert.equal(r.status,0,r.stderr); }, terminal:'boss', args:() => ['chat','--project','shop','--questions',questionFile], sent:true, verify:s => { assert.ok(s.shop.chat.find(m => m.card === 'shop-card-1234').closedAt); assert.equal(s.home.issues[0].status,'complete'); newManagerCard(s); } },
+    { name: 'plain manager message leaves card open', setup:() => seedManagerCard(), terminal:'boss', args:() => ['chat','--project','shop','A plain update'], sent:true, verify:s => { assert.equal(s.shop.chat[0].closedAt,undefined); assert.equal(s.shop.chat[1].text,'A plain update'); } },
+  ];
+  for (const row of cardCases) {
+    reset(); row.setup?.();
+    const before=stateSnapshot(), result=agentCli(row.terminal,...row.args());
+    assert.equal(result.status===0,row.sent,`${row.name}: ${result.stderr||result.stdout}`);
+    if(row.error) assert.match(result.stderr,row.error,row.name);
+    if(row.unchanged) assert.deepEqual(stateSnapshot(),before,row.name);
+    row.verify?.(stateSnapshot());
+    if(row.sent) { const after=stateSnapshot(); assert.ok((after.shop.chat??[]).length > (before.shop.chat??[]).length || (after.home.chat??[]).length > (before.home.chat??[]).length || after.home.issues.some((issue,index) => (issue.thread??[]).length > (before.home.issues[index].thread??[]).length),row.name); }
+  }
+  console.log(`cards: ${cardCases.length} scratch CLI cases passed`);
+
   reset();
   assert.equal(module.workTime().on, true);
   assert.equal(module.workTime().until, at('15:30'));
