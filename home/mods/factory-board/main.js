@@ -6,7 +6,7 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, Scrollbar, TextareaState, Textarea, TextView } from "gpui-base";
 import { checking, closeOverlay, exec, home, nextCommand, notify, props, readTextFile, run, setBadge, setShared, settings, shared, terminals, theme, watchFolder } from "herdr";
-import { view, showAgent, showTerminal } from "./where.js";
+import { view, showAgent, showTerminal, projectManager } from "./where.js";
 
 const MONO = "Geist Mono";
 const COLUMNS = [
@@ -38,6 +38,7 @@ function plain(title) {
 export default class FactoryBoard extends View {
   init(_props, cx) {
     this.projects = null;
+    this.follow = Boolean(_props?.follow);
     this.shown = props()?.project ?? null;
     this.picked = props()?.task ?? null; // task id
     this.tab = null; // report | review | brief; null picks the most useful one
@@ -183,7 +184,8 @@ export default class FactoryBoard extends View {
   }
 
   current() {
-    return this.projects?.find((p) => p.project === this.shown) ?? (props()?.project ? null : this.projects?.[0]);
+    const name = this.follow ? projectManager()?.project?.project : this.shown;
+    return this.projects?.find((p) => p.project === name) ?? (this.follow || props()?.project ? null : this.projects?.[0]);
   }
 
   task() {
@@ -383,7 +385,7 @@ export default class FactoryBoard extends View {
   }
 
   render() {
-    const t = theme(), project = this.current(), pinned = Boolean(props()?.project);
+    const t = theme(), project = this.current(), pinned = Boolean(props()?.project || props()?.follow);
     const live = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));
     const stuck = (task) => ["blocked", "error"].includes(live.get(agentOf(task))?.status);
     const waitingIn = (p) => managersOf(p).filter((m) => m.question && m.question.with !== "jiyu").length + p.tasks.filter(stuck).length;
@@ -398,12 +400,12 @@ export default class FactoryBoard extends View {
     const to = project ? this.addressee(project) : null, manager = live.get(to?.terminal), managers = project ? managersOf(project) : [], task = this.task();
     const busyAgents = (project?.tasks ?? []).filter((x) => live.get(agentOf(x))?.status === "working").length;
 
-    const root = v_flex().id("factory-board").size_full().min_h(0).p(14).gap(12).bg(t.background).text_color(t.foreground)
+    const root = v_flex().id("factory-board").size_full().min_h(0).p(14).when(this.follow, (el) => el.pt(16)).gap(12).bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
       .when(Boolean(props()?.page), (el) => el.rounded(10).border_1().border_color(t.border))
       .on_size_change((size, cx) => { this.width = size.width / settings().zoom; this.height = size.height / settings().zoom; cx.notify(); })
-      .child(h_flex().flex_none().gap(8).items_center()
-        .children(pinned ? [...(project?.logo ? [image(project.logo).size(18).flex_none().rounded(4)] : []), div().text_size(14).font_semibold().child(this.shown)] : (this.projects ?? []).map((p) =>
+      .child(h_flex().flex_none().gap(8).items_center().when(this.follow, (el) => el.h(28))
+        .children(pinned ? [...(project?.logo ? [image(project.logo).size(18).flex_none().rounded(4)] : []), div().text_size(14).font_semibold().child(project?.project ?? "")] : (this.projects ?? []).map((p) =>
           h_flex().id(`project-${p.project}`).h(28).px(10).gap(6).items_center().flex_none().rounded(7).text_size(12.8).cursor_pointer()
             .bg(p === project ? t.selected : t.background).text_color(p === project ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { this.shown = p.project; this.picked = null; this.archived = false; this.creating = false; this.error = ""; cx.notify(); })

@@ -2,10 +2,10 @@
 // request and the side panels. Quiet enough to read as a footnote. It also reads
 // the factory's state for the sidebar (shared "factory.status").
 
-import { View, div, image, svg } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window, machines, props } from "herdr";
-import { here, track, docs, closeDoc, showTerminal, leave, managersOf, terminalInFront, terminalChat, chatInFront } from "./where.js";
+import { checking, spaces, panes, theme, run, layout, readTextFile, writeTextFile, layoutOptions, nextCommand, terminals, shared, setShared, exec, home, notify, watchFolder, focused, window, machines } from "herdr";
+import { here, track, docs, closeDoc, showTerminal, leave, managersOf, terminalInFront, terminalChat, chatInFront, projectManager, rememberCenter, showWork } from "./where.js";
 import { prButton } from "./lib/remote.js";
 import { ACCENTS, withAccent } from "./lib/accent.js";
 import { chosen, elsewhere, leftAt, noted, restore, shownTab, stillThere } from "./history.js";
@@ -44,7 +44,6 @@ function find(node, id) {
 export default class FactoryStatus extends View {
   init(_props, cx) {
     if (checking()) return;
-    if (props()?.part === "conversation-header") return;
     this.history = [];
     this.homeSession = `${Date.now()}/${Math.random()}`;
     setShared("factory.home.session", this.homeSession);
@@ -80,11 +79,12 @@ export default class FactoryStatus extends View {
             else this.openHome(id);
           }
           if (command.startsWith("contact/")) this.openHome(command.slice(8));
+          if (command === "swap-conversation") this.swapConversation();
           if (command.startsWith("project/")) this.openProject(command.slice(8));
           if (command.startsWith("code/")) this.openProject(command.slice(5), "project-terminal");
           if (command === "factory") {
             if (find(layout(), "main-stack")?.active === "factory") showTerminal();
-            else run("layout.select", { stack: "main-stack", child: "factory" });
+            else { rememberCenter(); run("layout.select", { stack: "main-stack", child: "factory" }); }
           }
           if (command !== "toggle-sidebar") continue;
           if (find(layout(), "sidebar")?.hidden) {
@@ -105,7 +105,7 @@ export default class FactoryStatus extends View {
     if (shows === "project") {
       const chat = shared("factory.project");
       if (chat?.chat === "jiyu") return this.openHome("jiyu");
-      return run("layout.select", { stack: "project-mode", child: "project-chat" });
+      return this.selectConversation("project-chat");
     }
     if (shows !== "work") return showTerminal();
     const dashboard = panes().find((p) => p.mod === "factory-home" && p.tab === f?.tab);
@@ -120,47 +120,59 @@ export default class FactoryStatus extends View {
   }
 
   openProject(id, mode = "project-chat") {
-    const project = this.projects?.find((p) => managersOf(p).some((m) => `${p.project}/${m.id}` === id));
-    const manager = project && managersOf(project).find((m) => `${project.project}/${m.id}` === id);
-    const jiyu = id === "jiyu";
-    if (!manager && !jiyu) return;
-    const terminal = jiyu ? shared("factory.status")?.jiyu?.terminal : manager.terminal;
-    const live = terminals().some((t) => t.address === terminal && t.state === "live");
-    const pane = panes().find((p) => p.terminal === terminal);
-    const space = jiyu ? shared("factory.status")?.jiyu?.space : project.manager.space;
-    if (space && spaces().some((s) => s.id === space)) run("space.select", { id: space });
+    const manager = projectManager(id);
+    if (!manager) return;
+    const pane = manager.terminal && panes().find((p) => p.terminal === manager.terminal);
+    if (manager.space && spaces().some((s) => s.id === manager.space)) run("space.select", { id: manager.space });
     if (pane) run("tab.select", { id: pane.tab });
-    this.projectTab = pane?.tab ?? spaces().find((s) => s.id === space)?.tabs.find((t) => t.active)?.id;
-    const title = manager?.title ?? "Manager", name = jiyu ? "Jiyu" : title.toLowerCase().includes(project.project.toLowerCase()) ? title : `${project.project[0].toUpperCase()}${project.project.slice(1)}'s ${title}`;
-    setShared("factory.project", { chat: id, project: project?.project ?? null, terminal: live ? terminal : null, name, logo: project?.logo ?? null, space });
-    const root = layout(), code = find(root, "project-terminal"), board = find(root, "project-board");
-    if (!code || !board) return;
-    if ((live && code.content?.terminal !== terminal) || board.content.props.project !== (project?.project ?? "")) {
-      if (live) {
-        code.type = "block";
-        code.content = { terminal };
-        delete code.children;
-      }
-      board.content.props.project = project?.project ?? "";
-      run("layout.set", { layout: root });
+    this.projectTab = pane?.tab ?? spaces().find((s) => s.id === manager.space)?.tabs.find((t) => t.active)?.id;
+    setShared("factory.project", { chat: id, mode: "project-chat" });
+    run("layout.select", { stack: "project-right", child: id === "jiyu" ? "project-home" : "project-board" });
+    this.selectConversation(mode, true);
+  }
+
+  selectConversation(mode, opening = false) {
+    const manager = projectManager();
+    if (!manager) return;
+    if (mode === "project-terminal" && !manager.live) mode = "project-chat";
+    if (mode === "project-terminal" && !manager.live.status) {
+      const pane = manager.terminal && panes().find((p) => p.terminal === manager.terminal);
+      if (pane) { run("tab.select", { id: pane.tab }); run("pane.focus", { pane: pane.pane }); }
+      return showWork();
     }
-    run("layout.select", { stack: "project-right", child: jiyu ? "project-home" : "project-board" });
-    run("layout.select", { stack: "project-mode", child: live ? mode : "project-chat" });
-    run("layout.select", { stack: "main-stack", child: "project" });
-    if (live && mode === "project-terminal") run("pane.focus", { terminal });
+    if (mode === "project-terminal") run("agent.focus", { terminal: manager.terminal });
+    setShared("factory.project", { chat: manager.id, mode });
+    run("layout.select", { stack: "project-mode", child: mode });
+    if (opening) run("layout.select", { stack: "main-stack", child: "project" });
+    if (mode === "project-terminal") run("pane.focus", { terminal: manager.terminal });
+    this.projectCorrection = null;
   }
 
   swapConversation() {
-    const chat = shared("factory.project");
-    if (!chat) return;
-    const mode = find(layout(), "project-mode")?.active;
-    if (mode === "project-terminal") {
-      if (chat.chat === "jiyu") return this.openHome("jiyu");
-      return run("layout.select", { stack: "project-mode", child: "project-chat" });
+    const manager = projectManager();
+    if (!manager) return;
+    if (shared("factory.project")?.mode === "project-terminal") {
+      if (manager.id === "jiyu") return this.openHome("jiyu");
+      return this.selectConversation("project-chat");
     }
-    if (!chat.terminal || !terminals().some((t) => t.address === chat.terminal && t.state === "live")) return;
-    run("layout.select", { stack: "project-mode", child: "project-terminal" });
-    run("pane.focus", { terminal: chat.terminal });
+    this.selectConversation("project-terminal");
+  }
+
+  syncConversation() {
+    if (find(layout(), "main-stack")?.active !== "project") return;
+    const selected = shared("factory.project");
+    if (selected?.chat && !selected.mode) return this.selectConversation(find(layout(), "project-mode")?.active ?? "project-chat");
+    if (selected?.mode && find(layout(), "project-mode")?.active !== selected.mode) return this.selectConversation(selected.mode);
+    if (selected?.mode !== "project-terminal") return;
+    const manager = projectManager();
+    if (!manager?.live) return;
+    if (!manager.live.status) return this.selectConversation("project-terminal");
+    const shown = focused()?.agent;
+    if (shown === manager.terminal) { this.projectCorrection = null; return; }
+    const correction = `${manager.id}/${manager.terminal}/${shown}`;
+    if (correction === this.projectCorrection) return;
+    this.projectCorrection = correction;
+    run("agent.focus", { terminal: manager.terminal });
   }
 
   // Home shows the chat or issue named, else what was open there last. Starts Jiyu if needed.
@@ -198,7 +210,7 @@ export default class FactoryStatus extends View {
     const space = spaces().find((s) => s.tabs.some((x) => x.id === pane.tab));
     if (space && !space.active) run("space.select", { id: space.id });
     run("tab.select", { id: pane.tab });
-    showTerminal();
+    showWork();
     if (!dashboard && shared("factory.home.chat")?.tab !== pane.tab) {
       run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-home", props: {} });
     }
@@ -270,7 +282,7 @@ export default class FactoryStatus extends View {
     const folder = this.folder(), space = spaces().find((s) => s.active);
     if (!folder) return notify({ title: "No folder to open a terminal in" });
     run("tab.new", { space: space.id, folder, name: folder.split("/").pop() || folder });
-    if (find(layout(), "main-stack")?.active !== "work") showTerminal();
+    if (find(layout(), "main-stack")?.active !== "work") showWork();
   }
 
   // A side panel: the same switch the tab bar offers, as a quiet word here.
@@ -304,11 +316,13 @@ export default class FactoryStatus extends View {
       const settings = await exec(`${home()}/.local/bin/factory`, ["config"], { timeout: 20000 });
       if (settings.code !== 0) return;
       const { roles = {}, sectors = {} } = JSON.parse(settings.stdout);
-      const models = {}, waits = [], logos = {}, sector = {}, questions = [], managers = {};
+      const models = {}, waits = [], logos = {}, sector = {}, questions = [], managers = {}, chats = {};
       for (const p of this.projects) {
-        for (const m of managersOf(p)) if (m.terminal) {
+        for (const m of managersOf(p)) {
           const title = m.title ?? "Manager", name = title.toLowerCase().includes(p.project.toLowerCase()) ? title : `${p.project[0].toUpperCase()}${p.project.slice(1)}'s ${title}`;
-          managers[m.terminal] = { project: p.project, id: m.id, chat: `${p.project}/${m.id}`, name, cwd: p.repo, logo: p.logo ?? null, space: p.manager.space };
+          const chat = { terminal: m.terminal, project: p.project, id: m.id, chat: `${p.project}/${m.id}`, name, cwd: p.repo, logo: p.logo ?? null, space: p.manager.space };
+          chats[chat.chat] = chat;
+          if (m.terminal) managers[m.terminal] = chat;
         }
         if (p.sector && p.manager?.space) sector[p.manager.space] = p.sector;
         if (p.logo && p.manager?.space) logos[p.manager.space] = p.logo;
@@ -337,7 +351,7 @@ export default class FactoryStatus extends View {
       }
       for (const thread of [page?.chat, ...(page?.issues.filter((x) => x.status !== "archived").map((x) => x.thread) ?? [])]) if (openCard(thread)) waits.push(null);
       const jiyu = await readTextFile(`${home()}/.local/state/factory/jiyu.json`).then(JSON.parse, () => null);
-      const next = { projects: Object.fromEntries(this.projects.filter((p) => p.manager?.space).map((p) => [p.manager.space, p.project])), models, waits, logos, sectors, sector, managers, picture: page?.picture ?? null, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
+      const next = { projects: Object.fromEntries(this.projects.filter((p) => p.manager?.space).map((p) => [p.manager.space, p.project])), models, waits, logos, sectors, sector, managers, chats, picture: page?.picture ?? null, jiyu: jiyu && { terminal: jiyu.terminal, space: jiyu.space } };
       if (JSON.stringify(next) !== JSON.stringify(shared("factory.status"))) setShared("factory.status", next);
       const asked = shared("factory.asked") ?? {};
       const view = shared("factory.home.view"), dashboard = panes().find((p) => p.pane === view?.pane);
@@ -410,7 +424,8 @@ export default class FactoryStatus extends View {
     if (!strip || checking()) return;
     const open = docs().list.length > 0, want = (open || Boolean(focused()?.shown)) && shows !== "factory" && shows !== "project";
     if (want === Boolean(strip.hidden)) run(want ? "layout.show" : "layout.hide", { id: "center-tabs" });
-    if (shows === "viewer" && (!open || (this.tab && tab !== this.tab))) showTerminal();
+    if (shows === "viewer" && this.tab && tab !== this.tab) showWork();
+    else if (shows === "viewer" && !open) showTerminal();
     if (shows === "viewer" && this.shows !== "viewer") run("factory-changes.focus");
     if (shows === "work" && ["viewer", "factory"].includes(this.shows)) {
       const pane = panes().find((p) => p.tab === tab && p.focused) ?? panes().find((p) => p.tab === tab);
@@ -458,6 +473,7 @@ export default class FactoryStatus extends View {
     }
     if (find(root, "main-stack")?.active === "project" && this.projectTab && tab !== this.projectTab) showTerminal();
     this.projectTab = find(root, "main-stack")?.active === "project" ? tab : null;
+    this.syncConversation();
     this.syncCenter(root, tab);
     this.page = page;
     this.tab = tab;
@@ -468,25 +484,8 @@ export default class FactoryStatus extends View {
     if (!checking() && JSON.stringify(now) !== JSON.stringify(shared("factory.here"))) setShared("factory.here", now);
   }
 
-  conversationHeader(t) {
-    const chat = shared("factory.project");
-    if (!chat) return div();
-    const code = find(layout(), "project-mode")?.active === "project-terminal";
-    const picture = chat.chat === "jiyu" ? shared("factory.status")?.picture : chat.logo;
-    const color = chat.chat === "jiyu" ? t.accent : t[shared("space.colors")?.[chat.space]] ?? t.raised;
-    const mark = picture ? image(picture).size(chat.project ? 16 : 24).when(Boolean(chat.project), (el) => el.rounded(4)).when(!chat.project, (el) => el.rounded_full())
-      : h_flex().size(chat.project ? 16 : 24).when(Boolean(chat.project), (el) => el.rounded(4)).when(!chat.project, (el) => el.rounded_full()).items_center().justify_center().bg(color).text_color(t.solid_foreground).text_size(chat.project ? 9.5 : 11).font_bold().child(chat.project ? chat.project[0].toUpperCase() : "J");
-    return h_flex().id("terminal-chat-header").size_full().px(24).pt(26).pb(14).gap(9).items_center().bg(t.background).text_color(t.foreground)
-      .child(mark)
-      .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(chat.name))
-      .child(h_flex().id("terminal-chat-switch").h(28).w(30).flex_none().items_center().justify_center().rounded(7).border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(code ? "Chat" : chat.terminal ? "Claude Code" : "Claude Code: Not running")
-        .on_click(() => this.swapConversation()).child(svg(code ? "mods/factory-changes/icons/message-square.svg" : "mods/factory-home/terminal.svg").size(14)));
-  }
-
   render(cx) {
     const t = theme(), root = layout();
-    if (props()?.part === "conversation-header") return this.conversationHeader(t);
     const panel = find(root, "panel"), body = find(root, "panel-body");
     const open = Boolean(panel && !panel.hidden);
     const repo = this.repo ?? {}, pr = repo.pr, folder = this.folder();

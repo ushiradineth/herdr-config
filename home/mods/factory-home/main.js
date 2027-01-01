@@ -5,7 +5,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
 import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, settings, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { showAgent, managersOf, centerShows, showTerminal, chatFolder, find as findNode } from "./where.js";
+import { showAgent, managersOf, centerShows, showWork, chatFolder, find as findNode, projectManager } from "./where.js";
 import { drafts, loadDrafts, saveDrafts } from "./drafts.js";
 import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
 
@@ -129,6 +129,7 @@ const isDue = ({ due, timed }) => due !== null && Date.now() >= (timed ? due : d
 export default class FactoryHome extends View {
   init(_props, cx) {
     this.surface = _props ?? {};
+    if (this.surface.header) return;
     this.projects = null;
     this.page = null; // what `factory home` holds
     this.error = "";
@@ -200,6 +201,7 @@ export default class FactoryHome extends View {
 
   close() {
     this.closed = true;
+    if (this.surface.header) return;
     if (!checking() && !this.surface.conversation && !this.surface.dashboard) setShared("factory.home.running", null);
     this.life.leave();
     this.life.input.release?.();
@@ -1231,7 +1233,7 @@ export default class FactoryHome extends View {
     return Boolean(pane) && (pane.zoomed || panes().filter((p) => p.tab === pane.tab).length === 1);
   }
   show(id, cx) {
-    if (this.surface.dashboard) return run(`factory-status.contact/${id}`);
+    if (this.surface.dashboard) return run(typeof id === "number" ? `factory-status.home/issue/${id}` : `factory-status.contact/${id}`);
     this.syncDraftInputs(cx);
     const pane = this.pane();
     if (shared("factory.home.chat")?.tab === pane?.tab) setShared("factory.home.chat", null);
@@ -1306,7 +1308,7 @@ export default class FactoryHome extends View {
             if (space && !space.active) run("space.select", { id: space.id });
             run("tab.select", { id: pane.tab });
             run("pane.focus", { pane: pane.pane });
-            showTerminal();
+            showWork();
           } else if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
             run("pane.focus", { pane: pane.pane });
           } else ready = true;
@@ -1528,21 +1530,23 @@ export default class FactoryHome extends View {
     return h_flex().id("home-close").size(28).flex_none().items_center().justify_center().rounded(7).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Close").on_click((_e, cx) => this.show(null, cx)).child(svg("mods/pane/close.svg").size(13));
   }
-  managerHeader(t, x) {
-    const life = x.id === "life", jiyu = x.id === "jiyu", terminal = life ? lifeTerminals().find(isLifeChat)?.address : jiyu ? this.page.jiyu : x.manager.terminal;
+  managerHeader(t, x, projectPage = false) {
+    const code = projectPage && shared("factory.project")?.mode === "project-terminal";
+    const life = x.id === "life", jiyu = x.id === "jiyu", terminal = projectPage ? x.terminal : life ? lifeTerminals().find(isLifeChat)?.address : jiyu ? this.page.jiyu : x.manager.terminal;
     const live = terminals().find((a) => a.address === terminal && a.state === "live");
     const problem = !live ? "Not running" : isStuck(live) ? (life ? "Needs you" : live.report?.msg ?? "Needs permission") : "";
-    const tip = life ? "Open Life's terminal" : live?.program?.name ?? "Claude Code";
+    const tip = code ? "Chat" : life ? "Open Life's terminal" : live?.program?.name ?? "Claude Code";
     return h_flex().w_full().flex_none().gap(9).items_center().child(life ? svg("mods/factory-sidebar/life.svg").size(24).text_color(t.muted) : jiyu ? this.face(t) : this.mark(t, x.project))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.name))
-        .when(!life, (el) => el.child(this.closer(t)))
+        .when(!life && !projectPage, (el) => el.child(this.closer(t)))
         .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `${tip}: ${problem}` : tip)
           .when(Boolean(problem), (el) => el.child(this.dot(t, t.blocked)))
           .child(this.button(t, "home-chat-terminal", problem ? `${tip}: ${problem}` : tip, (cx) => {
+            if (projectPage) return run("factory-status.swap-conversation");
             if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
             if (live && !life) showAgent(terminal, { terminal: true });
             else if (live) this.navigate({ terminal }, cx);
-          }, { icon: "terminal" })));
+          }, { icon: code ? "../factory-changes/icons/message-square" : "terminal" })));
   }
 
   managerChat(t, x) {
@@ -1663,6 +1667,12 @@ export default class FactoryHome extends View {
   render(cx) {
     if (this.closed) return div();
     const t = theme();
+    if (this.surface.header) {
+      const manager = projectManager();
+      this.page = { picture: shared("factory.status")?.picture };
+      return h_flex().size_full().px(24).pt(16).pb(14).bg(t.background).text_color(t.foreground)
+        .when(Boolean(manager), (el) => el.child(this.managerHeader(t, manager, true)));
+    }
     if (this.surface.conversation) {
       const x = this.page && this.projects && shared("factory.project")?.chat === this.open && this.shown();
       return x && this.replies.has(x.id) ? this.managerChat(t, x) : div();

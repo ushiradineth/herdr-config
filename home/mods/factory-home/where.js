@@ -35,6 +35,20 @@ export function terminalChat(address) {
   return managerOf(address)
 }
 
+/** The page resolves its manager from today's status, never a captured terminal address. */
+export function projectManager(id = shared('factory.project')?.chat) {
+  const status = shared('factory.status')
+  if (!id) return null
+  const known = status?.chats?.[id] ?? Object.entries(status?.managers ?? {}).map(([terminal, m]) => ({ ...m, terminal })).find((m) => m.chat === id)
+  if (id !== 'jiyu' && !known) return null
+  const terminal = id === 'jiyu' ? status?.jiyu?.terminal : known.terminal
+  const live = terminals().find((t) => t.address === terminal && t.state === 'live') ?? null
+  return { id, name: known?.name ?? 'Jiyu', terminal: live?.address ?? null, live,
+    space: known?.space ?? status?.jiyu?.space,
+    project: known ? { project: known.project, logo: known.logo, manager: { space: known.space } } : null,
+    manager: known ? { terminal } : null }
+}
+
 /** The conversation actually in front, rather than Home's last remembered one. */
 export function chatInFront() {
   if (centerShows() === 'project') return find(layout(), 'project-mode')?.active === 'project-chat' ? shared('factory.project')?.chat ?? null : null
@@ -160,7 +174,7 @@ export function showAgent(address, { terminal = false } = {}) {
   const sub = all.find((t) => t.address === address)
   remember(top === address ? null : { tab: pane.tab, terminal: address, name: nameOf(sub), parent: sub?.parent ?? top, cwd: sub?.cwd, shown: pane.pane }, null)
   run('terminal.show', top === address ? { pane: pane.pane } : { terminal: address, pane: pane.pane })
-  if (find(layout(), 'main-stack') && centerShows() !== 'work') showTerminal()
+  if (find(layout(), 'main-stack') && centerShows() !== 'work') showWork()
 }
 
 // ---- the center: files and diffs open as tabs beside the session's terminal (layout herdr-factory)
@@ -187,11 +201,26 @@ export function openDoc(doc, pin = false) {
   const preview = list.findIndex((d) => !d.pinned)
   const next = { ...doc, pinned: pin || Boolean(list[at]?.pinned) }
   setDocs({ active: doc.id, list: at >= 0 ? list.map((d, i) => (i === at ? next : d)) : preview >= 0 ? list.map((d, i) => (i === preview ? next : d)) : [...list, next] })
+  rememberCenter()
   run('layout.select', { stack: 'main-stack', child: 'viewer' })
 }
-export const showTerminal = () => run('layout.select', { stack: 'main-stack', child: 'work' })
+export function rememberCenter() {
+  const child = centerShows()
+  if (child === 'work' || child === 'project') setShared('factory.center', { tab: activeTab(), child })
+}
+export const showWork = () => run('layout.select', { stack: 'main-stack', child: 'work' })
+export function showTerminal() {
+  const back = shared('factory.center')
+  const child = ['viewer', 'factory'].includes(centerShows()) && back?.tab === activeTab() ? back.child : 'work'
+  const manager = child === 'project' && shared('factory.project')?.mode === 'project-terminal' ? projectManager() : null
+  if (manager?.live && !manager.live.status) return showWork()
+  if (manager?.terminal) run('agent.focus', { terminal: manager.terminal })
+  run('layout.select', { stack: 'main-stack', child })
+  if (manager?.terminal) run('pane.focus', { terminal: manager.terminal })
+}
 export function showDoc(id) {
   setDocs({ ...docs(), active: id })
+  rememberCenter()
   run('layout.select', { stack: 'main-stack', child: 'viewer' })
 }
 export const pinDoc = (id) => setDocs({ ...docs(), list: docs().list.map((d) => (d.id === id ? { ...d, pinned: true } : d)) })

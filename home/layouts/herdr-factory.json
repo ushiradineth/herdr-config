@@ -226,89 +226,117 @@
                     },
                     {
                       "id": "project",
-                      "type": "row",
-                      "gap": 0,
-                      "background": "background",
+                      "type": "column",
+                      "resizable": false,
+                      "background": "canvas",
+                      "padding": [
+                        0,
+                        10
+                      ],
                       "children": [
                         {
-                          "id": "project-left",
-                          "type": "column",
+                          "id": "project-gap",
+                          "type": "row",
                           "size": {
-                            "weight": 3
+                            "px": 10
                           },
-                          "min": 0,
+                          "children": []
+                        },
+                        {
+                          "id": "project-card",
+                          "type": "row",
+                          "gap": 0,
+                          "background": "background",
                           "children": [
                             {
-                              "id": "project-header",
-                              "type": "block",
+                              "id": "project-left",
+                              "type": "column",
+                              "resizable": false,
                               "size": {
-                                "px": 68
+                                "weight": 3
                               },
-                              "content": {
-                                "mod": "factory-status",
-                                "props": {
-                                  "part": "conversation-header"
-                                }
-                              }
-                            },
-                            {
-                              "id": "project-mode",
-                              "type": "stack",
-                              "active": "project-chat",
+                              "min": 0,
                               "children": [
                                 {
-                                  "id": "project-chat",
+                                  "id": "project-header",
                                   "type": "block",
+                                  "size": {
+                                    "px": 58
+                                  },
                                   "content": {
                                     "mod": "factory-home",
                                     "props": {
-                                      "conversation": true
+                                      "header": true
                                     }
                                   }
                                 },
                                 {
-                                  "id": "project-terminal",
-                                  "type": "column",
-                                  "children": []
+                                  "id": "project-mode",
+                                  "type": "stack",
+                                  "active": "project-chat",
+                                  "children": [
+                                    {
+                                      "id": "project-chat",
+                                      "type": "block",
+                                      "content": {
+                                        "mod": "factory-home",
+                                        "props": {
+                                          "conversation": true
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "id": "project-terminal",
+                                      "type": "block",
+                                      "content": {
+                                        "agent": "focused"
+                                      }
+                                    }
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "id": "project-right",
+                              "type": "stack",
+                              "size": {
+                                "weight": 2
+                              },
+                              "min": 0,
+                              "active": "project-board",
+                              "children": [
+                                {
+                                  "id": "project-board",
+                                  "type": "block",
+                                  "content": {
+                                    "mod": "factory-board",
+                                    "props": {
+                                      "follow": true
+                                    }
+                                  }
+                                },
+                                {
+                                  "id": "project-home",
+                                  "type": "block",
+                                  "content": {
+                                    "mod": "factory-home",
+                                    "props": {
+                                      "dashboard": true
+                                    }
+                                  }
                                 }
                               ]
                             }
-                          ]
-                        },
-                        {
-                          "id": "project-right",
-                          "type": "stack",
-                          "size": {
-                            "weight": 2
-                          },
-                          "min": 0,
-                          "active": "project-board",
+                          ],
                           "border": {
                             "width": 1,
                             "color": "border"
                           },
-                          "children": [
-                            {
-                              "id": "project-board",
-                              "type": "block",
-                              "content": {
-                                "mod": "factory-board",
-                                "props": {
-                                  "project": ""
-                                }
-                              }
-                            },
-                            {
-                              "id": "project-home",
-                              "type": "block",
-                              "content": {
-                                "mod": "factory-home",
-                                "props": {
-                                  "dashboard": true
-                                }
-                              }
-                            }
-                          ]
+                          "radius": 10,
+                          "divider": {
+                            "width": 1,
+                            "color": "border"
+                          }
                         }
                       ]
                     }

@@ -41,3 +41,7 @@ export const TextareaState = { new: ({ placeholder } = {}) => {
 export const InputState = TextareaState;
 export const Input = Textarea;
 export const Scrollbar = { vertical: (id) => el("scrollbar", id) };
+export const Editor = Textarea;
+export const EditorState = TextareaState;
+export const uniform_list = () => el('uniform_list');
+export const PathBuilder = {};

@@ -73,8 +73,8 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
   W.syncFiles = () => W.files.set("/scratch/home/.local/state/factory/home.json", JSON.stringify(W.data.page));
   W.syncFiles();
   const tabOf = () => W.tabIn[W.active.space];
-  W.panes = () => Object.entries(W.tabs).flatMap(([tab, t]) => t.panes.map((p) => ({ pane: p.pane, mod: p.mod, terminal: p.terminal ?? null, tab, zoomed: t.zoomed === p.pane, focused: t.focus === p.pane, cwd: "/scratch/x" })));
-  W.focused = () => { const tab = tabOf(), t = W.tabs[tab]; if (W.blockFocus) return {space:W.active.space,tab,pane:null,terminal:W.blockFocus,shown:null}; const p = t.panes.find((p) => p.pane === t.focus); return { space: W.active.space, tab, pane: t.focus, terminal: p?.terminal ?? null, shown: null, agent: null, cwd: "/scratch/x" }; };
+  W.panes = () => Object.entries(W.tabs).flatMap(([tab, t]) => t.panes.map((p) => ({ pane: p.pane, mod: p.mod, terminal: p.terminal ?? null, tab, zoomed: t.zoomed === p.pane, focused: !W.blockFocus && t.focus === p.pane, cwd: "/scratch/x" })));
+  W.focused = () => { const tab = tabOf(), t = W.tabs[tab]; if (W.blockFocus) return {space:W.active.space,tab,pane:null,terminal:W.agentChoice,shown:null,agent:W.agentChoice,cwd:"/scratch/x"}; const p = t.panes.find((p) => p.pane === t.focus); return { space: W.active.space, tab, pane: t.focus, terminal: p?.terminal ?? null, shown: null, agent: W.agentChoice ?? null, cwd: "/scratch/x" }; };
   W.spaces = () => Object.entries(W.tabs).map(([id, t]) => ({ id: t.space, active: t.space === W.active.space, name: t.space, tabs: Object.entries(W.tabs).filter(([, o]) => o.space === t.space).map(([x]) => ({ id: x, active: W.tabIn[t.space] === x })) })).filter((s, i, all) => all.findIndex((o) => o.id === s.id) === i);
   W.exec = (cmd, args) => {
     W.calls.push([cmd, args]);
@@ -86,7 +86,7 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
         if (W.load === "fail") return Promise.resolve({ code: 1, stdout: "", stderr: "factory broke" });
         return ok(JSON.stringify(verb === "status" ? W.data.projects : W.data.page));
       }
-      return ok(verb === "config" ? "{}" : "");
+      return ok(verb === "config" ? "{}" : verb === "approval" ? "null" : "");
     }
     if (cmd === "git") return Promise.resolve({ code: 1, stdout: "", stderr: "fatal: not a git repository" });
     if (cmd === "/usr/bin/python3") return ok('{"stamp":""}\n');
@@ -101,14 +101,10 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
     if (name === "space.select") { W.blockFocus = null; W.active.space = args.id; }
     else if (name === "tab.select") { W.active.space = W.tabs[args.id].space; W.tabIn[W.active.space] = args.id; }
     else if (name === "layout.select") { find(W.layout, args.stack).active = args.child; }
-    else if (name === "layout.set") {
-      const before = find(W.layout, "project-board").content;
-      W.layout = args.layout;
-      const after = find(W.layout, "project-board").content;
-      if (JSON.stringify(before) !== JSON.stringify(after)) {
-        if (W.board) { W.board.cx.dead = true; W.board.close(); W.boardCloses++; }
-        W.board = mount(Board, after.props); W.boardMounts++;
-      }
+    else if (name === "layout.set") throw new Error("navigation must never save a layout");
+    else if (name === "agent.focus") {
+      const t = W.terminals.find(t => t.address === args.terminal && t.state === "live" && t.status);
+      if (t && !W.refuseAgentFocus) W.agentChoice = t.address;
     }
     else if (name === "pane.focus" && args.terminal && W.stack === "project" && find(W.layout, "project-mode").active === "project-terminal") {
       W.blockFocus = args.terminal;
@@ -130,7 +126,7 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
       W.status?.render(W.status.cx);
       if (W.board) { W.part = find(W.layout, "project-board").content.props; W.boardTree = W.board.render(W.board.cx); W.part = {}; }
       if (W.conversation) W.chatTree = W.conversation.render(W.conversation.cx);
-      W.part = {part:"conversation-header"}; W.headerTree = W.status?.render(W.status.cx); W.part = {};
+      W.headerTree = W.header?.render(W.header.cx);
       if (W.home) { W.tree = W.home.render(W.home.cx); if (W.visible()) W.frames.push(centerOf(W.tree)); }
     } finally { W.drawing = false; }
   };
@@ -170,6 +166,8 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
   W.status = mount(FactoryStatus);
   if (dashboard) W.mountHome();
   W.conversation = mount(FactoryHome, {conversation:true});
+  W.header = mount(FactoryHome, {header:true});
+  W.board = mount(Board, {follow:true}); W.boardMounts++;
   W.dashboard = mount(FactoryHome, {dashboard:true});
   await flush();
   await W.advance(2000);
