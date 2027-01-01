@@ -75,7 +75,7 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
   const tabOf = () => W.tabIn[W.active.space];
   W.panes = () => Object.entries(W.tabs).flatMap(([tab, t]) => t.panes.map((p) => ({ pane: p.pane, mod: p.mod, terminal: p.terminal ?? null, tab, zoomed: t.zoomed === p.pane, focused: !W.blockFocus && t.focus === p.pane, cwd: "/scratch/x" })));
   W.focused = () => { const tab = tabOf(), t = W.tabs[tab]; if (W.blockFocus) return {space:W.active.space,tab,pane:null,terminal:W.agentChoice,shown:null,agent:W.agentChoice,cwd:"/scratch/x"}; const p = t.panes.find((p) => p.pane === t.focus); return { space: W.active.space, tab, pane: t.focus, terminal: p?.terminal ?? null, shown: null, agent: W.agentChoice ?? null, cwd: "/scratch/x" }; };
-  W.spaces = () => Object.entries(W.tabs).map(([id, t]) => ({ id: t.space, active: t.space === W.active.space, name: t.space, tabs: Object.entries(W.tabs).filter(([, o]) => o.space === t.space).map(([x]) => ({ id: x, active: W.tabIn[t.space] === x })) })).filter((s, i, all) => all.findIndex((o) => o.id === s.id) === i);
+  W.spaces = () => Object.entries(W.tabs).map(([id, t]) => ({ id: t.space, active: t.space === W.active.space, name: t.space, tabs: Object.entries(W.tabs).filter(([, o]) => o.space === t.space).map(([x]) => ({ id: x, name: x, active: W.tabIn[t.space] === x })) })).filter((s, i, all) => all.findIndex((o) => o.id === s.id) === i);
   W.exec = (cmd, args) => {
     W.calls.push([cmd, args]);
     const ok = (stdout = "") => Promise.resolve({ code: 0, stdout, stderr: "" });
@@ -93,18 +93,28 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
     if (cmd === "/bin/sh" && args[1].includes("drafts")) { W.files.set(args[3], args[4]); return ok(); }
     return ok();
   };
+  // The focused agent is the one in the tab now on show.
+  const follow = () => {
+    W.blockFocus = null;
+    const t = W.tabs[tabOf()], terminal = t?.panes.find((p) => p.pane === t.focus)?.terminal;
+    if (terminal) W.agentChoice = terminal;
+  };
   const apply = ([name, args = {}]) => {
     W.commands.push(name);
     W.commandArgs ??= []; W.commandArgs.push([name, structuredClone(args)]);
     const all = () => Object.entries(W.tabs);
     const paneTarget = () => { for (const [id, t] of all()) { const p = t.panes.find((p) => (args.pane ? p.pane === args.pane : p.terminal === args.terminal)); if (p) return [id, t, p]; } throw new Error(`no pane ${JSON.stringify(args)}`); };
-    if (name === "space.select") { W.blockFocus = null; W.active.space = args.id; }
-    else if (name === "tab.select") { W.active.space = W.tabs[args.id].space; W.tabIn[W.active.space] = args.id; }
+    if (name === "space.select") { W.active.space = args.id; follow(); }
+    else if (name === "tab.select") { W.active.space = W.tabs[args.id].space; W.tabIn[W.active.space] = args.id; follow(); }
     else if (name === "layout.select") { find(W.layout, args.stack).active = args.child; }
     else if (name === "layout.set") throw new Error("navigation must never save a layout");
     else if (name === "agent.focus") {
       const t = W.terminals.find(t => t.address === args.terminal && t.state === "live" && t.status);
-      if (t && !W.refuseAgentFocus) W.agentChoice = t.address;
+      if (!t || W.refuseAgentFocus) return;
+      W.agentChoice = t.address;
+      // As in the real app, this also brings the agent's tab back.
+      const at = all().find(([, x]) => x.panes.some((p) => p.terminal === t.address));
+      if (at) { W.active.space = at[1].space; W.tabIn[at[1].space] = at[0]; }
     }
     else if (name === "pane.focus" && args.terminal && W.stack === "project" && find(W.layout, "project-mode").active === "project-terminal") {
       W.blockFocus = args.terminal;
@@ -116,6 +126,17 @@ export async function world({ carry = true, store = {}, files = [], load = "ok",
     else if (name === "layout.show" || name === "layout.hide") { const node = find(W.layout, args.id); if (node) node.hidden = name === "layout.hide"; }
     else if (name === "layout.resize") { find(W.layout, args.id).size = {px:args.px}; }
     else if (!["terminal.show", "terminal.peek", "layout.show", "layout.hide", "factory-board.focus", "factory-changes.focus"].includes(name)) throw new Error(`unknown command ${name}`);
+  };
+  // The real app can move the focus during the call itself: the bottom line sees that, and runs, before the
+  // mod's next line. A test turns this on with W.eager.
+  W.during = (name, args) => {
+    if (!W.eager || W.syncing || !["space.select", "tab.select"].includes(name)) return false;
+    W.commands.push(name);
+    apply([name, args]);
+    W.commands.pop();
+    W.syncing = true;
+    try { as(W.status, () => W.status.sync(W.status.cx)); } finally { W.syncing = false; }
+    return true;
   };
   // What the person sees of the Home pane, or null while it is not on screen.
   W.visible = () => tabOf() === "home" && W.stack === "work" && W.tabs.home.panes.some((p) => p.pane === "D") && [null, "D"].includes(W.tabs.home.zoomed);

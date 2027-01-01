@@ -659,3 +659,70 @@ report('edge case: stopped lead without a source pane still has a project chat a
   assert.equal(W.stack, 'work'); assert.equal(W.focused().tab, 'design');
   console.log('PASS late selects: a wanted tab closed on the way loops nothing, and leaving still works');
 }
+
+// One click reaches the other project, from chat or Claude Code into either: whether Herdr selects after the
+// call, or moves the focus during it. Focusing an agent brings its tab back.
+{
+  const W = await world();
+  const { find } = await import('./world.mjs');
+  const shared = key => JSON.parse(W.shared.get(key) ?? 'null');
+  const projects = [{ space: 'sp-shop', tab: 'proj', chat: 'shop/manager', agent: 'm-shop' }, { space: 'sp-blog', tab: 'blog', chat: 'blog/manager', agent: 'm-blog' }];
+  // The chat opens from the project's row, Claude Code from its terminal button.
+  const click = async (to, mode) => {
+    if (mode === 'project-chat') await W.turn(() => W.sidebar.openProject(W.spaces().find(s => s.id === to.space)));
+    else await command(`code/${to.chat}`);
+    await settle();
+  };
+  const modes = ['project-chat', 'project-terminal'], failed = [];
+  for (const eager of [false, true]) for (const from of modes) for (const into of modes) for (const [a, b] of [projects, [...projects].reverse()]) {
+    W.eager = false;
+    await click(a, from);
+    W.eager = eager;
+    await click(b, into);
+    const got = { stack: W.stack, space: W.active.space, tab: W.focused().tab, mode: find(W.layout, 'project-mode').active, chat: shared('factory.project').chat, agent: into === 'project-terminal' ? W.focused().agent : b.agent };
+    const want = { stack: 'project', space: b.space, tab: b.tab, mode: into, chat: b.chat, agent: b.agent };
+    if (JSON.stringify(got) !== JSON.stringify(want)) failed.push(`${eager ? 'eager' : 'late'} ${a.chat} ${from} -> ${b.chat} ${into}: ${JSON.stringify(got)}`);
+  }
+  assert.deepEqual(failed, []);
+  console.log('PASS one click: every pair of chat, Claude Code and two projects ends on the wanted tab');
+}
+
+// A drawing of the sidebar reads each of Herdr's lists once at most: every read copies all terminals with
+// their arguments, and Herdr stops a drawing that takes too long.
+{
+  const Sidebar = (await import(`${ROOT}/factory-sidebar/main.js`)).default;
+  globalThis.localStorage ??= { getItem: () => null, setItem() {} };
+  const W = await world();
+  const { find } = await import('./world.mjs');
+  await command('project/shop/manager'); await settle();
+  const prompt = 'x'.repeat(30_000);
+  for (let i = W.terminals.length; i < 45; i++) {
+    const address = `t${i}`, paned = i % 3 === 0;
+    W.terminals.push({ address, state: 'live', status: 'idle', argv: ['agent', prompt], cwd: '/scratch/shop', parent: i % 3 === 1 ? 'm-shop' : null, program: { name: 'OpenCode' } });
+    if (paned) W.tabs[`tab-${i}`] = { space: `sp-${i % 5}`, panes: [{ pane: `p${i}`, terminal: address }], focus: `p${i}`, zoomed: null };
+  }
+  for (const t of W.terminals) t.argv = [...t.argv, prompt];
+  // A lead without its board has a button for it.
+  W.tabs.blog.panes = W.tabs.blog.panes.filter(p => p.mod !== 'factory-board');
+  // The stand-in's sleep returns at once, so the Life row's repeating look for its command must not answer.
+  const exec = W.exec;
+  W.exec = (cmd, ...rest) => cmd === 'test' ? new Promise(() => {}) : exec(cmd, ...rest);
+  const views = ['head', 'nav', 'list', 'foot'].map(part => W.mount(Sidebar, { part }));
+  for (const view of views) view.hasLife = true;
+  const draw = view => { W.part = view.part; try { return view.render(view.cx); } finally { W.part = {}; } };
+  const over = [];
+  for (const px of [268, 76]) {
+    find(W.layout, 'sidebar').size = { px };
+    for (const view of views) {
+      draw(view); // the first one hands out the projects' colors
+      W.counts = {};
+      draw(view);
+      const counts = W.counts;
+      W.counts = null;
+      for (const [name, n] of Object.entries(counts)) if (n > 1) over.push(`${view.part.part} at ${px}px: ${name}() ${n} times`);
+    }
+  }
+  assert.equal(W.terminals.length, 45);
+  assert.deepEqual(over, []);
+  console.log('PASS sidebar drawing: 45 terminals, each list read once at most');
+}

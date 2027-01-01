@@ -32,9 +32,24 @@ function find(node, id) {
   return null;
 }
 
+// One drawing's lists from Herdr. Each read copies a list, every terminal with its arguments, and Herdr stops
+// a drawing that takes too long: a list is read when first asked for and kept for that drawing. Without one
+// passed in, as on a click, each method reads afresh.
+function reading() {
+  const kept = {};
+  const once = (name, read) => (kept[name] ??= read());
+  return {
+    get terminals() { return once("terminals", terminals); },
+    get panes() { return once("panes", panes); },
+    get spaces() { return once("spaces", spaces); },
+    get agents() { return once("agents", agents); },
+    get layout() { return once("layout", layout); },
+  };
+}
+
 // The rail goes by the sidebar's width, so dragging its edge narrows it too.
-const rail = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 208;
-const stack = () => find(layout(), "main-stack");
+const rail = (tree = layout()) => (find(tree, "sidebar")?.size?.px ?? Infinity) < 208;
+const stack = (tree = layout()) => find(tree, "main-stack");
 
 function showWork() {
   if (stack()?.active !== "work") run("layout.select", { stack: "main-stack", child: "work" });
@@ -155,13 +170,13 @@ export default class FactorySidebar extends View {
       .when(Boolean(add), (el) => el.child(this.action(t, `add-${id}`, I("plus"), add.label, add.run, 13)));
   }
 
-  head(t, compact) {
+  head(t, compact, seen = reading()) {
     const w = window();
     // On the rail the window buttons own the top row: leave it to them.
     if (compact) return v_flex().size_full().bg(t.chrome);
     const lights = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen;
     // Native window buttons stay the same size when Herdr zoom changes.
-    const left = lights ? ((layout()?.traffic_lights?.[0] ?? 12) + 64) / settings().zoom : 12;
+    const left = lights ? ((seen.layout?.traffic_lights?.[0] ?? 12) + 64) / settings().zoom : 12;
     const icon = (id, name, action, tip) => div()
       .id(id)
       .size(26)
@@ -208,20 +223,20 @@ export default class FactorySidebar extends View {
         .child(icon("factory-close-window", "mods/tabs/win-close.svg", () => run("window.close"), "Close window")));
   }
 
-  navPart(t, compact) {
-    const onBoard = stack()?.active === "factory", space = shared("factory.status")?.jiyu?.space;
-    const homeView = shared("factory.home.view"), lifeChat = homeView?.life && panes().some((p) => p.pane === homeView.pane && spaces().some((s) => s.active && s.tabs.some((t) => t.active && t.id === p.tab)));
-    const jiyu = this.jiyu(), atHome = !onBoard && (stack()?.active !== "project" || shared("factory.project")?.chat === "jiyu") && !lifeChat && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
+  navPart(t, compact, seen = reading()) {
+    const onBoard = stack(seen.layout)?.active === "factory", space = shared("factory.status")?.jiyu?.space;
+    const homeView = shared("factory.home.view"), lifeChat = homeView?.life && seen.panes.some((p) => p.pane === homeView.pane && seen.spaces.some((s) => s.active && s.tabs.some((t) => t.active && t.id === p.tab)));
+    const jiyu = this.jiyu(seen), atHome = !onBoard && (stack(seen.layout)?.active !== "project" || shared("factory.project")?.chat === "jiyu") && !lifeChat && seen.spaces.some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab(seen)));
     const board = () => { if (!onBoard) { rememberCenter(); run("layout.select", { stack: "main-stack", child: "factory" }); } };
     // Questions and stuck agents; the status bar reads them from the factory.
-    const status = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x.status]));
+    const status = new Map(seen.terminals.filter((x) => x.state === "live").map((x) => [x.address, x.status]));
     const waiting = (shared("factory.status")?.waits ?? []).filter((x) => x === null || NEEDS.includes(status.get(x))).length;
     const homeState = h_flex().flex_none().gap(8).items_center()
       .when(waiting > 0, (el) => el.child(div().font_family("Geist Mono").text_size(10.5).text_color(t.blocked).child(String(waiting))))
       .when(Boolean(jiyu?.status), (el) => el.child(end().child(div().size(5).rounded_full().bg(t[jiyu.status] ?? t.dim))));
     const more = () => run("mod.open", { name: "factory-more" });
-    const lives = this.hasLife ? lifeTerminals() : [];
-    const life = lives[0]?.status, lifeOn = stack()?.active === "work" && (lifeChat || lives.some((x) => x.address === here().terminal));
+    const lives = this.hasLife ? lifeTerminals(seen) : [];
+    const life = lives[0]?.status, lifeOn = stack(seen.layout)?.active === "work" && (lifeChat || lives.some((x) => x.address === here(seen).terminal));
     const dot = () => life === "working"
       ? div().size(5).rounded_full().flex_none().bg(t.working).loop("opacity", { from: 0.35, to: 1, period: 1300 })
       : div().size(5).rounded_full().flex_none().bg(t[life] ?? t.dim);
@@ -260,10 +275,10 @@ export default class FactorySidebar extends View {
 
 
   // A project's colour, shared with Herdr's own lists so every view agrees.
-  colors() {
+  colors(seen = reading()) {
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const kept = { ...(shared("space.colors") ?? {}) };
-    const list = spaces();
+    const list = seen.spaces;
     const ids = new Set(list.map((p) => p.id));
     let changed = false;
     for (const id of Object.keys(kept)) if (!ids.has(id)) { delete kept[id]; changed = true; }
@@ -277,21 +292,21 @@ export default class FactorySidebar extends View {
     return kept;
   }
 
-  jiyu() {
+  jiyu(seen = reading()) {
     const address = shared("factory.status")?.jiyu?.terminal;
-    return address ? terminals().find((x) => x.address === address && x.state === "live") ?? null : null;
+    return address ? seen.terminals.find((x) => x.address === address && x.state === "live") ?? null : null;
   }
 
   // The spaces to list: Jiyu's is Home, above them, and one made just for Life is no factory.
-  listed() {
+  listed(seen = reading()) {
     const space = shared("factory.status")?.jiyu?.space;
     const order = this.sectors().map(([id]) => id);
-    const life = new Set(lifeTerminals().map((x) => x.address));
+    const life = new Set(lifeTerminals(seen).map((x) => x.address));
     const lifes = (s) => {
-      const own = panes().filter((p) => p.terminal && s.tabs.some((x) => x.id === p.tab));
+      const own = seen.panes.filter((p) => p.terminal && s.tabs.some((x) => x.id === p.tab));
       return s.name === "Life" && own.length > 0 && own.every((p) => life.has(p.terminal));
     };
-    return spaces().filter((s) => s.id !== space && !lifes(s)).sort((a, b) => order.indexOf(this.sectorOf(a)) - order.indexOf(this.sectorOf(b)));
+    return seen.spaces.filter((s) => s.id !== space && !lifes(s)).sort((a, b) => order.indexOf(this.sectorOf(a)) - order.indexOf(this.sectorOf(b)));
   }
 
   // The groups the projects are in, in order: [id, name].
@@ -327,11 +342,11 @@ export default class FactorySidebar extends View {
 
   // The pane of a project's lead manager, when its tab has no board. The manager's terminal
   // was started as `factory manager <project>`; a hired manager's also has an id.
-  boardless(space) {
+  boardless(space, seen = reading()) {
     if (space.machine) return null;
-    const all = panes(), tabs = new Set((space.tabs ?? []).map((x) => x.id));
-    for (const { address } of terminals()) {
-      const manager = managerOf(address);
+    const all = seen.panes, tabs = new Set((space.tabs ?? []).map((x) => x.id));
+    for (const { address } of seen.terminals) {
+      const manager = managerOf(address, seen.terminals);
       if (manager?.id !== "manager") continue;
       const pane = all.find((p) => p.terminal === address && tabs.has(p.tab));
       if (pane) return all.some((p) => p.tab === pane.tab && p.mod === "factory-board") ? null : { pane, project: manager.project };
@@ -339,10 +354,10 @@ export default class FactorySidebar extends View {
     return null;
   }
 
-  lead(space) {
+  lead(space, seen = reading()) {
     if (space.machine) return null;
     const tabs = new Set((space.tabs ?? []).map((t) => t.id));
-    return terminals().find((t) => managerOf(t.address)?.id === "manager" && panes().some((p) => p.terminal === t.address && tabs.has(p.tab)));
+    return seen.terminals.find((t) => managerOf(t.address, seen.terminals)?.id === "manager" && seen.panes.some((p) => p.terminal === t.address && tabs.has(p.tab)));
   }
 
   openProject(space) {
@@ -354,10 +369,10 @@ export default class FactorySidebar extends View {
     showWork();
   }
 
-  chatting(space) {
-    const chat = chatInFront();
+  chatting(space, seen = reading()) {
+    const chat = chatInFront(seen);
     return Boolean(chat && !space.machine && (Object.values(shared("factory.status")?.managers ?? {}).some((m) => m.chat === chat && m.space === space.id)
-      || terminals().some((t) => managerOf(t.address)?.chat === chat && panes().some((p) => p.terminal === t.address && space.tabs?.some((tab) => tab.id === p.tab)))));
+      || seen.terminals.some((t) => managerOf(t.address, seen.terminals)?.chat === chat && seen.panes.some((p) => p.terminal === t.address && space.tabs?.some((tab) => tab.id === p.tab)))));
   }
 
   openBoard(space, { pane, project }) {
@@ -372,8 +387,8 @@ export default class FactorySidebar extends View {
     run("pane.split", { direction: "right", pane: pane.pane, mod: "factory-board", props: { project } });
   }
 
-  projects(t, compact) {
-    const list = this.listed();
+  projects(t, compact, seen = reading()) {
+    const list = this.listed(seen);
     if (compact) {
       return v_flex().w_full().items_center().gap(3).pt(6)
         .children(list.map((s) => div()
@@ -387,7 +402,7 @@ export default class FactorySidebar extends View {
           .rounded(7)
           .text_size(11.5)
           .font_semibold()
-          .text_color(s.active || this.chatting(s) ? t.foreground : t.muted)
+          .text_color(s.active || this.chatting(s, seen) ? t.foreground : t.muted)
           .when(s.active, (el) => el.bg(t.selected))
           .hover((s2) => s2.bg(t.hover))
           .tooltip(s.name)
@@ -395,17 +410,17 @@ export default class FactorySidebar extends View {
           .child(this.logo(s) ? image(this.logo(s)).size(18).rounded(4) : [...s.name][0]?.toUpperCase() ?? "?")
           .when(Boolean(s.status), (s2) => s2.child(div().absolute().right(4).bottom(4).size(5).rounded_full().bg(t[s.status] ?? t.dim)))));
     }
-    const colors = this.colors();
+    const colors = this.colors(seen);
     // Next and previous agent go down the list as shown.
-    setAgentOrder(list.flatMap((space) => (space.tabs ?? []).flatMap((tab) => agents().filter((a) => a.tab === tab.id).map((a) => a.address))));
+    setAgentOrder(list.flatMap((space) => (space.tabs ?? []).flatMap((tab) => seen.agents.filter((a) => a.tab === tab.id).map((a) => a.address))));
     const pressedIndex = list.findIndex((space) => space.id === this.pressed);
     const unavailable = new Set(machines().filter((machine) => machine.layout === "unavailable").map((machine) => machine.name));
     const row = (space) => {
       const i = list.indexOf(space);
-      const rows = this.inside(t, space), folded = this.folded.has(space.id);
+      const rows = this.inside(t, space, seen), folded = this.folded.has(space.id);
       const hovered = this.hovered === space.id;
       const branch = space.branch && space.branch !== "main" && space.branch !== "master" ? space.branch : null;
-      const closed = this.boardless(space);
+      const closed = this.boardless(space, seen);
       const dot = Boolean(space.status) && (folded || !rows.length) && !(hovered && rows.length), chevron = hovered && rows.length > 0;
       const head = h_flex()
         .id(`ws-${space.id}`)
@@ -417,7 +432,7 @@ export default class FactorySidebar extends View {
         .rounded(6)
         .items_center()
         .text_size(13)
-        .text_color(space.active || this.chatting(space) ? t.foreground : t.muted)
+        .text_color(space.active || this.chatting(space, seen) ? t.foreground : t.muted)
         .when(space.active && (folded || !rows.length), (el) => el.bg(t.selected))
         .when(!space.active || !folded, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .cursor_pointer()
@@ -478,29 +493,29 @@ export default class FactorySidebar extends View {
   }
 
   // The tab that is Home. Jiyu's space can hold other tabs, and those are listed under Terminals.
-  homeTab() {
-    const address = this.jiyu()?.address;
-    return panes().find((p) => p.terminal === address)?.tab ?? null;
+  homeTab(seen = reading()) {
+    const address = this.jiyu(seen)?.address;
+    return seen.panes.find((p) => p.terminal === address)?.tab ?? null;
   }
 
   // What runs outside every project, also without a pane: what the person opened beside Jiyu, and what lost its tab.
-  loose() {
-    const all = terminals().filter((x) => x.state === "live"), jiyu = this.jiyu()?.address, tabs = new Set(this.listed().flatMap((s) => (s.tabs ?? []).map((x) => x.id)));
-    const paned = new Set(panes().filter((p) => tabs.has(p.tab)).map((p) => p.terminal));
-    const life = new Set(lifeTerminals().map((x) => x.address));
+  loose(seen = reading()) {
+    const all = seen.terminals.filter((x) => x.state === "live"), jiyu = this.jiyu(seen)?.address, tabs = new Set(this.listed(seen).flatMap((s) => (s.tabs ?? []).map((x) => x.id)));
+    const paned = new Set(seen.panes.filter((p) => tabs.has(p.tab)).map((p) => p.terminal));
+    const life = new Set(lifeTerminals(seen).map((x) => x.address));
     // A project shows what its own terminals started, and what those did.
     const inProject = (x, left = 8) => paned.has(x.address) || (left > 0 && all.some((up) => up.address === x.parent && inProject(up, left - 1)));
     return all.filter((x) => x.address !== jiyu && !life.has(x.address) && !inProject(x));
   }
 
-  loosely(t) {
-    const list = this.loose(), jiyu = shared("factory.status")?.jiyu?.space, current = here().terminal, onWork = stack()?.active === "work";
+  loosely(t, seen = reading()) {
+    const list = this.loose(seen), jiyu = shared("factory.status")?.jiyu?.space, current = here(seen).terminal, onWork = stack(seen.layout)?.active === "work";
     // In any other space it would be that project's.
-    const add = spaces().some((s) => s.id === jiyu) ? { label: "New terminal", run: () => { run("tab.new", { space: jiyu, folder: home() }); showWork(); } } : null;
+    const add = seen.spaces.some((s) => s.id === jiyu) ? { label: "New terminal", run: () => { run("tab.new", { space: jiyu, folder: home() }); showWork(); } } : null;
     return v_flex().pt(6)
       .child(this.section(t, "Terminals", "terminals", list.some((x) => NEEDS.includes(x.status)), add))
       .children(this.folded.has("terminals") ? [] : list.map((x) => {
-        const pane = panes().find((p) => p.terminal === x.address), folder = x.cwd === home() ? "~" : x.cwd?.split("/").pop();
+        const pane = seen.panes.find((p) => p.terminal === x.address), folder = x.cwd === home() ? "~" : x.cwd?.split("/").pop();
         const title = strip(pane?.title), busy = !x.program?.shell;
         const name = pane?.name || x.name || (busy ? [x.program?.name, title].filter((s, i, all) => s && all.indexOf(s) === i).join(" · ") : folder) || x.address;
         // Always asks: a shell can look idle with jobs behind it.
@@ -550,8 +565,9 @@ export default class FactorySidebar extends View {
   }
 
   // What runs in a project: its tabs' agents with their sub-agents, and its plain terminals.
-  inside(t, space) {
-    const all = terminals().filter((x) => x.state === "live"), tops = agents(), current = here().terminal;
+  inside(t, space, seen = reading()) {
+    const all = seen.terminals.filter((x) => x.state === "live"), tops = seen.agents, current = here(seen).terminal, front = chatInFront(seen);
+    const chatOf = (address) => managerOf(address, seen.terminals)?.chat;
     const known = new Set(tops.map((a) => a.address)), models = shared("factory.status")?.models ?? {};
     const under = (parent, depth) => all.filter((x) => x.parent === parent.address && !known.has(x.address)).flatMap((x) => {
       // Factory names are "<project>-<task>", with "-r" for the task's reviewer.
@@ -562,17 +578,17 @@ export default class FactorySidebar extends View {
     });
     const show = (tab) => { run("space.select", { id: space.id }); run("tab.select", { id: tab.id }); showWork(); };
     const ofTab = (tab, quiet) => {
-      const mine = tops.filter((a) => a.tab === tab.id), inTab = panes().filter((p) => p.tab === tab.id && p.terminal);
+      const mine = tops.filter((a) => a.tab === tab.id), inTab = seen.panes.filter((p) => p.tab === tab.id && p.terminal);
       const shown = tab.active && space.active;
       const children = (address) => under(all.find((x) => x.address === address) ?? { address }, 2);
       // A tab with one agent is that agent; its other panes don't need a row.
       if (mine.length < 2) {
-        const agent = mine[0] ?? all.find((a) => managerOf(a.address) && inTab.some((p) => p.terminal === a.address));
+        const agent = mine[0] ?? all.find((a) => managerOf(a.address, seen.terminals) && inTab.some((p) => p.terminal === a.address));
         return [this.row(t, { id: `tab-${tab.id}`, name: sessionName(tab, inTab.find((p) => p.terminal === agent?.address) ?? inTab[0]), model: models[agent?.address], program: agent?.program ?? inTab[0]?.program, status: tab.status, tab, space, quiet,
-          chatting: Boolean(chatInFront()) && managerOf(agent?.address)?.chat === chatInFront(), on: shown && (inTab.some((p) => p.terminal === current) || !current), onClick: () => (agent ? showAgent(agent.address) : show(tab)) }), ...inTab.flatMap((p) => children(p.terminal))];
+          chatting: Boolean(front) && chatOf(agent?.address) === front, on: shown && (inTab.some((p) => p.terminal === current) || !current), onClick: () => (agent ? showAgent(agent.address) : show(tab)) }), ...inTab.flatMap((p) => children(p.terminal))];
       }
       return [...mine.flatMap((a) => [this.row(t, { id: `agent-${a.address}`, name: a.pane_name || strip(a.title) || a.program?.name || a.address, model: models[a.address], program: a.program, status: a.status, quiet, space,
-        chatting: Boolean(chatInFront()) && managerOf(a.address)?.chat === chatInFront(), on: shown && a.address === current, onClick: () => showAgent(a.address) }), ...children(a.address)]),
+        chatting: Boolean(front) && chatOf(a.address) === front, on: shown && a.address === current, onClick: () => showAgent(a.address) }), ...children(a.address)]),
         ...inTab.filter((p) => !mine.some((a) => a.address === p.terminal)).flatMap((p) => children(p.terminal))];
     };
     const away = (tab) => tab.settled && !(tab.active && space.active) && tab.status !== "blocked" && tab.status !== "done";
@@ -582,9 +598,9 @@ export default class FactorySidebar extends View {
       ...(open ? put.flatMap((tab) => ofTab(tab, true)) : [])];
   }
 
-  foot(t, compact) {
+  foot(t, compact, seen = reading()) {
     const name = home().split(/[\\/]/).filter(Boolean).pop() ?? "you";
-    const needing = agents().filter((a) => a.status === "blocked" || a.status === "done").length;
+    const needing = seen.agents.filter((a) => a.status === "blocked" || a.status === "done").length;
     // The person's picture opens the settings; its dot says an app update is ready.
     const avatar = (size) => div().relative().size(size).flex_none()
       .child(image("mods/factory-sidebar/avatar.png").size(size).rounded_full())
@@ -610,9 +626,9 @@ export default class FactorySidebar extends View {
         .child(unfold)
         .child(settingsButton(h_flex().size(28).flex_none().justify_center().rounded_full()).child(avatar(22)));
     }
-    const machine = spaces().find((s) => s.active)?.machine;
+    const machine = seen.spaces.find((s) => s.active)?.machine;
     // The row is as tall as the status bar, so both read as one line across the window.
-    return v_flex().size_full().justify_end().child(h_flex().w_full().h(find(layout(), "status")?.size?.px ?? 36).flex_none().items_center().gap(8).pl(7).pr(12)
+    return v_flex().size_full().justify_end().child(h_flex().w_full().h(find(seen.layout, "status")?.size?.px ?? 36).flex_none().items_center().gap(8).pl(7).pr(12)
       .child(settingsButton(h_flex().h(26).min_w(0).pl(3).pr(10).gap(8).rounded_full().font_family("Geist Mono").text_size(10.5).text_color(t.muted))
         .child(avatar(20))
         .child(div().min_w(0).truncate().child(name)))
@@ -624,12 +640,12 @@ export default class FactorySidebar extends View {
   }
 
   render() {
-    const t = theme();
-    const compact = rail();
+    const t = theme(), seen = reading();
+    const compact = rail(seen.layout);
     const part = props()?.part ?? "list";
-    if (part === "head") return v_flex().size_full().bg(t.chrome).child(this.head(t, compact));
-    if (part === "nav") return v_flex().size_full().bg(t.chrome).px(compact ? 0 : 8).child(this.navPart(t, compact));
-    if (part === "foot") return v_flex().size_full().bg(t.chrome).child(this.foot(t, compact));
+    if (part === "head") return v_flex().size_full().bg(t.chrome).child(this.head(t, compact, seen));
+    if (part === "nav") return v_flex().size_full().bg(t.chrome).px(compact ? 0 : 8).child(this.navPart(t, compact, seen));
+    if (part === "foot") return v_flex().size_full().bg(t.chrome).child(this.foot(t, compact, seen));
     return v_flex()
       .size_full()
       .min_h(0)
@@ -647,7 +663,7 @@ export default class FactorySidebar extends View {
           cx.notify();
         })
         .overflow_y_scrollbar()
-        .child(this.projects(t, compact))
-        .when(!compact, (el) => el.child(this.loosely(t))));
+        .child(this.projects(t, compact, seen))
+        .when(!compact, (el) => el.child(this.loosely(t, seen))));
   }
 }
