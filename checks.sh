@@ -618,3 +618,5 @@ try {
   fs.rmSync(root,{recursive:true,force:true});
 }
 WORKTIME
+
+node home/mods/factory-home/tests/projpage/projpage.mjs

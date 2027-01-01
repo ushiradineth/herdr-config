@@ -5,7 +5,8 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
 import { appHome, checking, exec, focused, home, layout, panes, readTextFile, run, shared, setShared, settings, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { showAgent, managersOf, centerShows, showTerminal, chatFolder } from "./where.js";
+import { showAgent, managersOf, centerShows, showWork, chatFolder, find as findNode, projectManager } from "./where.js";
+import { drafts, loadDrafts, saveDrafts } from "./drafts.js";
 import { LifeChat, deliver, isLifeChat, lifeTerminals, PREPARE } from "./life.js";
 
 // What Home shows again: the last chat or issue opened, null once it is closed or gone. Never Life.
@@ -110,8 +111,6 @@ const quoteText = (m) => [...plain(wordsIn(previewText(m)))].slice(0, 200).join(
 // Herdr draws pictures only from its own folder, so each one shown has a small copy there, named after its path.
 // Arguments: the folder, then a name and a path for each. Prints "name width height"; copies no longer shown go.
 const PREVIEWS = "data/factory-home/pictures";
-const DRAFTS = `${appHome()}/data/factory-home/drafts.json`;
-const SAVE_DRAFTS = 'umask 077; mkdir -p "${1%/*}" || exit; tmp=$(mktemp "${1%/*}/drafts.XXXXXX") || exit; printf %s "$2" > "$tmp" && mv "$tmp" "$1"';
 const previewOf = (path) => `${[...path].reduce((n, c) => (Math.imul(n, 31) + c.codePointAt(0)) >>> 0, 7).toString(36)}-${path.length}.png`;
 const MAKE_PREVIEWS = `umask 077; mkdir -p "$1" && cd "$1" || exit 1; shift; keep=" "
 size() { sips -g pixelWidth -g pixelHeight "$1" 2>/dev/null | awk '/pixel/ { printf " %s", $2 }'; }
@@ -129,6 +128,8 @@ const isDue = ({ due, timed }) => due !== null && Date.now() >= (timed ? due : d
 
 export default class FactoryHome extends View {
   init(_props, cx) {
+    this.surface = _props ?? {};
+    if (this.surface.header) return;
     this.projects = null;
     this.page = null; // what `factory home` holds
     this.workRefreshFor = null;
@@ -136,7 +137,7 @@ export default class FactoryHome extends View {
     this.busy = false;
     this.hiddenHeld = new Set();
     this.prompts = new Map(); // a stuck agent → what it asks to be allowed
-    this.open = shared(LAST) ?? null; // a chat, an issue's number, or nothing
+    this.open = this.surface.conversation ? shared("factory.project")?.chat ?? null : shared(LAST) ?? null; // a chat, an issue's number, or nothing
     this.thread = ScrollHandle.new(); // its conversation
     this.newest = 0; // the bottom anchor's index in the last layout
     this.threadReady = false;
@@ -148,15 +149,12 @@ export default class FactoryHome extends View {
     this.replies = new Map(); // one text box per conversation
     this.finished = new Set();
     this.unsent = new Set(); // the text boxes with something in them
-    this.drafts = {};
+    this.drafts = drafts.texts;
     this.cards = new Map();
-    this.edited = new Set();
-    this.draftsReady = checking();
-    this.draftError = "";
+    this.edited = drafts.edited;
     this.previews = new Map(); // picture → { file, w, h }, its small copy
     this.looked = new Map(); // a path as pasted → the picture there, or null
     this.lookups = new Set(); // those and pastes still running; a failed paste gives its box
-    this.saving = new Set(); // pasted pictures not yet written
     this.full = null; // the picture shown large over the page
     this.previewed = null; // the paths it last ran for; none yet, so the first run clears old copies // the pictures those were made for
     this.newIssue = this.box("New issue", "new", (text) => ["home", "issue", "--", text], cx);
@@ -167,8 +165,10 @@ export default class FactoryHome extends View {
     this.beginThread(cx);
     this.takeRequest(cx);
     cx.timer.every(100, (cx) => {
+      this.syncDraftInputs(cx);
+      if (this.surface.conversation) this.takeConversation(cx);
       const running = { session: shared("factory.home.session"), pane: this.pane()?.pane ?? null };
-      if (JSON.stringify(running) !== JSON.stringify(shared("factory.home.running"))) setShared("factory.home.running", running);
+      if (!this.surface.conversation && !this.surface.dashboard && JSON.stringify(running) !== JSON.stringify(shared("factory.home.running"))) setShared("factory.home.running", running);
       this.takeRequest(cx);
       this.syncLife(cx);
       this.syncThread(cx);
@@ -183,12 +183,7 @@ export default class FactoryHome extends View {
       this.syncView();
     });
     cx.spawn(async (cx) => {
-      try {
-        const saved = JSON.parse(await readTextFile(DRAFTS) ?? "{}");
-        if (!saved || typeof saved !== "object" || Array.isArray(saved) || Object.values(saved).some((text) => typeof text !== "string")) throw new Error("Invalid drafts file.");
-        for (const [key, text] of Object.entries(saved)) if (!this.edited.has(key)) this.drafts[key] = text;
-      } catch (e) { this.draftError = `${DRAFTS}: ${e?.message ?? e}`; }
-      this.draftsReady = true;
+      await loadDrafts();
       if (this.edited.size) await this.saveDrafts();
       this.reload(cx);
     });
@@ -202,14 +197,19 @@ export default class FactoryHome extends View {
     });
   }
 
+  get draftsReady() { return checking() || drafts.ready; }
+  get draftError() { return drafts.error; }
+
   syncView() {
+    if (this.surface.conversation || this.surface.dashboard) return;
     const view = { pane: this.pane()?.pane ?? null, id: this.open, chat: this.open === "jiyu" && Boolean(this.page && this.projects) && this.hasCenter(), life: this.open === "life" && this.hasCenter() };
     if (JSON.stringify(view) !== JSON.stringify(shared("factory.home.view"))) setShared("factory.home.view", view);
   }
 
   close() {
     this.closed = true;
-    if (!checking()) setShared("factory.home.running", null);
+    if (this.surface.header) return;
+    if (!checking() && !this.surface.conversation && !this.surface.dashboard) setShared("factory.home.running", null);
     this.life.leave();
     this.life.input.release?.();
     for (const input of [...this.replies.values(), this.newIssue, ...[...this.cards.values()].flatMap((c) => c.inputs)]) input.release?.();
@@ -217,19 +217,59 @@ export default class FactoryHome extends View {
   }
 
   saveDrafts() {
-    if (!this.draftsReady || this.draftError || this.savingDrafts) return this.savingDrafts;
-    this.savingDrafts = (async () => {
-      try {
-        let text;
-        do {
-          text = JSON.stringify(this.drafts);
-          const r = await exec("/bin/sh", ["-c", SAVE_DRAFTS, "sh", DRAFTS, text]);
-          if (r.code !== 0) throw new Error(r.stderr || r.stdout);
-        } while (text !== JSON.stringify(this.drafts));
-      } catch (e) { this.error = String(e?.message ?? e); }
-      finally { this.savingDrafts = null; }
-    })();
-    return this.savingDrafts;
+    return saveDrafts()?.catch((e) => { this.error = String(e?.message ?? e); });
+  }
+
+  // Brings a box, or all of a card's, up to the shared draft, with its pictures' markers. True if it had to.
+  syncDraftInput(input, cx) {
+    if (!this.draftsReady) return false;
+    const c = input.draftCard;
+    if (c) {
+      const saved = this.drafts[`card/${c.message.card}`];
+      if (saved === c.saved || this.cardClosed(c) || c.sending) return false;
+      const state = JSON.parse(saved ?? "null");
+      c.index = state?.index ?? 0;
+      c.answers = state?.answers ?? {};
+      c.inputs.forEach((box, i) => box.set_value(c.answers[c.message.questions[i].id]?.text ?? ""));
+      c.saved = saved;
+      c.motion = null;
+      for (const box of c.inputs) this.findPaths(box, cx);
+      return true;
+    }
+    const key = input.draftKey;
+    if (key === undefined || sentText(input.content()) === (this.drafts[key] ?? "")) return false;
+    input.set_value(this.drafts[key] ?? "");
+    if (this.drafts[key]) this.unsent.add(key); else this.unsent.delete(key);
+    this.findPaths(input, cx);
+    return true;
+  }
+
+  syncDraftInputs(cx) {
+    for (const input of [this.newIssue, ...this.replies.values(), ...[...this.cards.values()].flatMap((c) => c.inputs)]) {
+      if (this.syncDraftInput(input, cx)) cx.notify();
+    }
+  }
+
+  takeConversation(cx) {
+    const request = shared("factory.home.chat");
+    if (request?.project && request.close) { setShared("factory.home.chat", null); this.full = null; cx.notify(); }
+    const id = shared("factory.project")?.chat;
+    if (!id || !this.page || !this.projects) return;
+    if (id !== this.open) {
+      this.full = null;
+      this.open = id;
+      this.beginThread(cx);
+      this.prepareAnswers(cx);
+      this.prepareCards(cx);
+      this.conversationVisible = false;
+      cx.notify();
+    }
+    const visible = this.onScreen();
+    if (visible && !this.conversationVisible) {
+      const card = this.cards.get(openCard(this.shown()?.thread)?.card);
+      (card?.inputs[card.index] ?? this.replies.get(id))?.focus();
+    }
+    this.conversationVisible = visible;
   }
 
   factory(args) {
@@ -345,6 +385,8 @@ export default class FactoryHome extends View {
 
   // The Home page is in front of the person.
   onScreen() {
+    if (this.surface.conversation) return centerShows() === "project" && shared("factory.project")?.chat === this.open && findNode(layout(), "project-mode")?.active === "project-chat";
+    if (this.surface.dashboard) return false;
     const find = (node) => node?.id === "main-stack" ? node : (node?.children ?? []).map(find).find(Boolean);
     return this.hasCenter() && this.pane()?.tab === focused()?.tab && find(layout())?.active === "work";
   }
@@ -587,6 +629,7 @@ export default class FactoryHome extends View {
   // A text box that grows with its text. Enter sends, Shift+Enter starts a line.
   box(placeholder, key, command, cx) {
     const input = TextareaState.new({ placeholder });
+    input.draftKey = key;
     input.set_auto_grow(1, 12);
     input.send = (cx) => {
       if (this.lookups.size) return this.afterLookups([input], cx, (cx) => input.send(cx));
@@ -596,7 +639,7 @@ export default class FactoryHome extends View {
       if (target) args.splice(args.indexOf("--"), 0, "--to", String(target.at));
       if (text) this.act(args, cx, (cx) => {
         if (target && this.replyTarget(key)?.at === target.at) this.setReplyTarget(key, null, cx);
-        if (sentText(input.content()) === written) {
+        if (sentText(input.content()) === written && this.drafts[key] === written) {
           input.set_value(""); this.unsent.delete(key); delete this.drafts[key];
           cx.spawn(async (cx) => { await this.saveDrafts(); cx.notify(); });
         }
@@ -640,8 +683,8 @@ export default class FactoryHome extends View {
 
   // A draft's pictures are paths in its text. Those still there get their markers back.
   restore(input, key, cx) {
-    input.set_value(this.drafts[key]);
-    this.unsent.add(key);
+    input.set_value(this.drafts[key] ?? "");
+    if (this.drafts[key]) this.unsent.add(key); else this.unsent.delete(key);
     this.findPaths(input, cx);
   }
 
@@ -649,12 +692,15 @@ export default class FactoryHome extends View {
   // `factory home archive` deletes it. The marker goes in at once, so the box holds its place while the file is
   // written; selected text stays until there is a picture to put in its place.
   paste(input, cx) {
+    this.syncDraftInput(input, cx);
     const folder = `${home()}/.local/state/factory/images`, file = `${folder}/${Date.now()}.png`;
     const { start, end } = input.selected_range(), selected = input.value().slice(start, end);
     let done;
     const pasting = new Promise((resolve) => { done = resolve; });
     this.lookups.add(pasting);
-    this.saving.add(file);
+    const saving = exec("/bin/sh", ["-c", 'umask 077; mkdir -p "$1" && osascript -l JavaScript -e "$3" "$2" || { rm -f "$2"; exit 1; }', "sh", folder, file, SAVE_PICTURE])
+      .finally(() => drafts.pictures.delete(file));
+    drafts.pictures.set(file, saving);
     this.error = "";
     input.set_selected_range({ start: end, end });
     input.replace_with_token({ id: file, text: MARKER });
@@ -662,12 +708,12 @@ export default class FactoryHome extends View {
     cx.spawn(async (cx) => {
       let paths = [], error;
       try {
-        const r = await exec("/bin/sh", ["-c", 'umask 077; mkdir -p "$1" && osascript -l JavaScript -e "$3" "$2" || { rm -f "$2"; exit 1; }', "sh", folder, file, SAVE_PICTURE]);
+        const r = await saving;
         if (r.code === 0) paths = r.stdout.split("\n").filter(Boolean);
         if (!paths.length) error = r.code === 0 ? "There is no picture to paste." : "Couldn't save the picture.";
       } catch (e) { error = String(e?.message ?? e); }
       if (error) this.error = error;
-      this.saving.delete(file);
+      this.syncDraftInput(input, cx);
       const held = !this.closed && input.tokens().find(({ token }) => token.id === file); // unless the person took it out
       if (held) {
         const over = !error && input.value().slice(0, held.range.start).endsWith(selected) ? selected.length : 0;
@@ -681,6 +727,7 @@ export default class FactoryHome extends View {
 
   // Puts a marker for each picture over a stretch of the text, or takes the stretch out. The cursor keeps its place.
   place(input, start, end, paths, cx) {
+    if (this.syncDraftInput(input, cx)) return;
     const at = input.selected_range().start, now = start + paths.length * MARKER.length;
     input.set_selected_range({ start, end });
     if (!paths.length) input.replace("");
@@ -694,13 +741,16 @@ export default class FactoryHome extends View {
 
   // The path of a picture on this Mac becomes its marker too. Each path is looked up once.
   findPaths(input, cx) {
+    if (this.syncDraftInput(input, cx)) return; // which looked them up
     for (const { raw, found } of pathsIn(input.value())) {
       let known = this.looked.get(raw);
       if (known === null) continue;
       if (typeof known === "string") { this.swap(input, raw, cx); continue; }
       if (!known) {
         const path = found.replace(/^~/, home()).replace(/\\(.)/g, "$1");
-        known = exec("/bin/test", ["-f", path]).then((r) => (r.code === 0 ? path : null), () => null); // else it stays text
+        // Another copy may have put this draft here before its clipboard file was written.
+        known = Promise.resolve(drafts.pictures.get(path)).then(() => exec("/bin/test", ["-f", path]))
+          .then((r) => (r.code === 0 ? path : null), () => null); // else it stays text
         this.looked.set(raw, known);
       }
       let done;
@@ -715,6 +765,7 @@ export default class FactoryHome extends View {
     }
   }
   swap(input, raw, cx) {
+    this.syncDraftInput(input, cx);
     const m = pathsIn(input.value()).find((m) => m.raw === raw);
     if (m) this.place(input, m.index, m.index + raw.length, [this.looked.get(raw)], cx);
   }
@@ -734,7 +785,7 @@ export default class FactoryHome extends View {
     const messages = [...this.list().flatMap((x) => [x, ...x.thread]), ...(this.page.chat ?? []), ...this.projects.flatMap((p) => p.chat ?? [])];
     const inputs = [...this.replies.values(), this.newIssue, ...[...this.cards.values()].flatMap((c) => c.inputs)];
     const paths = [...new Set(messages.flatMap((m) => [m.text, ...Object.values(m.answers ?? {}).map((a) => a.text)].flatMap(picturesIn))
-      .concat(inputs.flatMap((input) => input.tokens().map(({ token }) => token.id)).filter((path) => !this.saving.has(path))))];
+      .concat(Object.values(this.drafts).flatMap(picturesIn), inputs.flatMap((input) => input.tokens().map(({ token }) => token.id))))].filter((path) => !drafts.pictures.has(path));
     if (paths.join("\n") === this.previewed) return;
     this.previewing = true;
     cx.spawn(async (cx) => {
@@ -776,6 +827,11 @@ export default class FactoryHome extends View {
     cx.notify();
   }
 
+  fullPicture(t, wide) {
+    return h_flex().id("home-full").size_full().p(24).items_center().justify_center().bg(t.background).cursor_pointer()
+      .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, wide ? 1500 : 420, 860));
+  }
+
   picture(t, path, w, h, onClick = "") {
     const p = this.previews.get(path);
     if (!p) return div().text_size(11.5).text_color(t.dim).child(path);
@@ -806,10 +862,11 @@ export default class FactoryHome extends View {
       if (!c) {
         let saved;
         try { saved = JSON.parse(this.drafts[key] ?? "null"); } catch { /* start empty */ }
-        c = { message: m, index: Math.min(Math.max(saved?.index ?? 0, 0), m.questions.length), answers: saved?.answers ?? {}, inputs: [] };
+        c = { saved: this.drafts[key], message: m, index: Math.min(Math.max(saved?.index ?? 0, 0), m.questions.length), answers: saved?.answers ?? {}, inputs: [] };
         this.cards.set(m.card, c);
         c.inputs = m.questions.map((q) => {
           const input = TextareaState.new({ placeholder: q.options ? "Add something" : "Your answer" });
+          input.draftCard = c;
           input.set_auto_grow(1, 12);
           input.set_value(c.answers[q.id]?.text ?? "");
           input.changed = (cx) => {
@@ -847,7 +904,7 @@ export default class FactoryHome extends View {
   keepCard(c, cx) {
     const key = `card/${c.message.card}`;
     this.edited.add(key);
-    this.drafts[key] = JSON.stringify({ index: c.index, answers: c.answers });
+    c.saved = this.drafts[key] = JSON.stringify({ index: c.index, answers: c.answers });
     cx.spawn(async (cx) => { await this.saveDrafts(); cx.notify(); });
     cx.notify();
   }
@@ -1227,22 +1284,27 @@ export default class FactoryHome extends View {
     return this.find(this.open);
   }
   markRead() {
-    const x = this.page && this.projects && this.hasCenter() && this.pane().tab === focused()?.tab && window()?.active ? this.shown() : null;
+    const x = this.page && this.projects && this.onScreen() && window()?.active ? this.shown() : null;
     if (x?.fresh) this.factory(["home", "read", x.id]).catch(() => {});
   }
   hasCenter() {
+    if (this.surface.conversation) return true;
+    if (this.surface.dashboard) return false;
     const pane = this.pane();
     return Boolean(pane) && (pane.zoomed || panes().filter((p) => p.tab === pane.tab).length === 1);
   }
   show(id, cx) {
+    if (this.surface.dashboard) return run(typeof id === "number" ? `factory-status.home/issue/${id}` : `factory-status.contact/${id}`);
+    this.syncDraftInputs(cx);
     const pane = this.pane();
     if (shared("factory.home.chat")?.tab === pane?.tab) setShared("factory.home.chat", null);
     this.navigate({ chat: id }, cx);
   }
 
   takeRequest(cx) {
+    if (this.surface.conversation || this.surface.dashboard) return;
     const request = shared("factory.home.chat"), pane = this.pane();
-    if (!request || pane && request.tab !== pane.tab) return;
+    if (!request || request.project || pane && request.tab !== pane.tab) return;
     setShared("factory.home.chat", null);
     if (request.close && this.full) { this.full = null; cx.notify(); return; }
     if (request.close && this.open === null) return;
@@ -1307,7 +1369,7 @@ export default class FactoryHome extends View {
             if (space && !space.active) run("space.select", { id: space.id });
             run("tab.select", { id: pane.tab });
             run("pane.focus", { pane: pane.pane });
-            showTerminal();
+            showWork();
           } else if (focused()?.pane !== pane.pane || focused()?.tab !== pane.tab) {
             run("pane.focus", { pane: pane.pane });
           } else ready = true;
@@ -1537,26 +1599,30 @@ export default class FactoryHome extends View {
     return h_flex().id("home-close").size(28).flex_none().items_center().justify_center().rounded(7).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("Close").on_click((_e, cx) => this.show(null, cx)).child(svg("mods/pane/close.svg").size(13));
   }
-  managerHeader(t, x) {
-    const life = x.id === "life", jiyu = x.id === "jiyu", terminal = life ? lifeTerminals().find(isLifeChat)?.address : jiyu ? this.page.jiyu : x.manager.terminal;
+  managerHeader(t, x, projectPage = false) {
+    const code = projectPage && shared("factory.project")?.mode === "project-terminal";
+    const life = x.id === "life", jiyu = x.id === "jiyu", terminal = projectPage ? x.terminal : life ? lifeTerminals().find(isLifeChat)?.address : jiyu ? this.page.jiyu : x.manager.terminal;
     const live = terminals().find((a) => a.address === terminal && a.state === "live");
     const problem = !live ? "Not running" : isStuck(live) ? (life ? "Needs you" : live.report?.msg ?? "Needs permission") : "";
-    const tip = life ? "Open Life's terminal" : live?.program?.name ?? "Claude Code";
+    const tip = code ? "Chat" : life ? "Open Life's terminal" : live?.program?.name ?? "Claude Code";
     return h_flex().w_full().flex_none().gap(9).items_center().child(life ? svg("mods/factory-sidebar/life.svg").size(24).text_color(t.muted) : jiyu ? this.face(t) : this.mark(t, x.project))
         .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().child(x.name))
-        .when(!life, (el) => el.child(this.closer(t)))
+        .when(!life && !projectPage, (el) => el.child(this.closer(t)))
         .child(h_flex().flex_none().gap(4).items_center().tooltip(problem ? `${tip}: ${problem}` : tip)
           .when(Boolean(problem), (el) => el.child(this.dot(t, t.blocked)))
           .child(this.button(t, "home-chat-terminal", problem ? `${tip}: ${problem}` : tip, (cx) => {
+            if (projectPage) return run("factory-status.swap-conversation");
             if (shared("factory.home.chat")?.tab === this.pane()?.tab) setShared("factory.home.chat", null);
-            if (live) this.navigate({ terminal }, cx);
-          }, { icon: "terminal" })));
+            if (live && !life) showAgent(terminal, { terminal: true });
+            else if (live) this.navigate({ terminal }, cx);
+          }, { icon: code ? "../factory-changes/icons/message-square" : "terminal" })));
   }
 
   managerChat(t, x) {
     const life = x.id === "life";
-    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(16).pb(16).gap(14)
-      .child(this.managerHeader(t, x))
+    return v_flex().flex_1().min_w(0).h_full().min_h(0).px(24).pt(this.surface.conversation ? 0 : 16).pb(16).gap(14)
+      .when(!this.surface.conversation, (el) => el.child(this.managerHeader(t, x)))
+      .when(Boolean(this.surface.conversation && (this.draftError || this.error || this.loadError)), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.draftError || this.error || this.loadError)))
       .child(this.conversation(t, x).flex_1())
       .when(life && Boolean(this.life.error || this.life.readError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.life.error || this.life.readError)))
       .child(this.writing(t, life ? this.life.input : this.replies.get(x.id), x.id));
@@ -1644,9 +1710,8 @@ export default class FactoryHome extends View {
 
   // A factory's name over its lines; a click goes to its manager.
   heading(t, live, p, part) {
-    const lead = live.has(p.manager.terminal);
     return h_flex().w_full().gap(8).items_center().child(h_flex().id(`home-${part}-${p.project}`).flex_1().min_w(0).gap(8).items_center().text_size(12.8).text_color(t.muted).cursor_pointer()
-      .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => (lead ? showAgent(p.manager.terminal) : this.act(["open", p.project], cx)))
+      .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => run(`factory-status.project/${p.project}/manager`))
       .child(this.mark(t, p)).child(div().min_w(0).truncate().child(p.project)));
   }
 
@@ -1671,6 +1736,17 @@ export default class FactoryHome extends View {
   render(cx) {
     if (this.closed) return div();
     const t = theme();
+    if (this.surface.header) {
+      const manager = projectManager();
+      this.page = { picture: shared("factory.status")?.picture };
+      return h_flex().size_full().px(24).pt(16).pb(14).bg(t.background).text_color(t.foreground)
+        .when(Boolean(manager), (el) => el.child(this.managerHeader(t, manager, true)));
+    }
+    if (this.surface.conversation) {
+      const x = this.page && this.projects && shared("factory.project")?.chat === this.open && this.shown();
+      if (!x || !this.replies.has(x.id)) return div();
+      return this.previews.has(this.full) ? this.fullPicture(t, true) : this.managerChat(t, x);
+    }
     const center = this.hasCenter();
     const open = this.page && this.projects && center ? this.shown() : null;
     const empty = this.open === null && center;
@@ -1717,10 +1793,7 @@ export default class FactoryHome extends View {
     root.child(div().id("factory-home-scroll").flex_1().min_h(150).overflow_y_scrollbar().child(body)).when(Boolean(issues), (el) => el.child(this.contacts(t, live)).child(issues));
     // Menus that are not drawn are simply there when they are again.
     if (!issues || this.previews.has(this.full)) this.menus.clear();
-    if (this.previews.has(this.full)) {
-      return h_flex().id("home-full").size_full().p(24).items_center().justify_center().bg(t.background).cursor_pointer()
-        .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, open || empty ? 1500 : 420, 860));
-    }
+    if (this.previews.has(this.full)) return this.fullPicture(t, open || empty);
     const content = h_flex().size_full().min_h(0).items_start().bg(t.background).text_color(t.foreground)
       .when(Boolean(open), (el) => el.child(this.chat(t, open)))
       .when(empty, (el) => el.child(this.arrivingNothing(t)))

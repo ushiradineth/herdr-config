@@ -6,7 +6,7 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, Scrollbar, TextareaState, Textarea, TextView } from "gpui-base";
 import { checking, closeOverlay, exec, home, nextCommand, notify, props, readTextFile, run, setBadge, setShared, settings, shared, terminals, theme, watchFolder } from "herdr";
-import { view, showAgent, showTerminal } from "./where.js";
+import { view, showAgent, showTerminal, projectManager } from "./where.js";
 
 const MONO = "Geist Mono";
 const COLUMNS = [
@@ -23,6 +23,9 @@ const LEAD = "manager";
 const managersOf = (project) => [{ id: LEAD, title: project.manager.title ?? "Manager", terminal: project.manager.terminal, question: project.question },
   ...(project.managers ?? [])];
 const agentOf = (task) => (task.status === "review" ? task.reviewer : task.status === "working" ? task.terminal : null);
+const liveAgents = () => new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));
+const isStuck = (task, live) => ["blocked", "error"].includes(live.get(agentOf(task))?.status);
+const waitingIn = (p, live) => managersOf(p).filter((m) => m.question && m.question.with !== "jiyu").length + p.tasks.filter((x) => isStuck(x, live)).length;
 const WORDS = { working: "working", blocked: "needs you", error: "hit an error", done: "finished its turn", idle: "idle" };
 
 function age(ms) {
@@ -38,6 +41,8 @@ function plain(title) {
 export default class FactoryBoard extends View {
   init(_props, cx) {
     this.projects = null;
+    this.follow = Boolean(_props?.follow);
+    this.generation = 0;
     this.shown = props()?.project ?? null;
     this.picked = props()?.task ?? null; // task id
     this.tab = null; // report | review | brief; null picks the most useful one
@@ -57,7 +62,10 @@ export default class FactoryBoard extends View {
     this.name = InputState.new({ placeholder: "my-project" });
     this.brief = TextareaState.new({ rows: 6 });
     this.handle = cx.focus_handle();
+    this.followed = this.wanted(); // the project the state above belongs to
     if (checking()) return;
+    if (this.follow) cx.timer.every(100, (cx) => this.reset(cx));
+    cx.timer.every(1000, () => this.count());
     // The page takes the keyboard when it shows, so typing doesn't reach the agent behind it.
     if (props()?.page) cx.spawn(async (cx) => {
       for (;;) {
@@ -89,12 +97,16 @@ export default class FactoryBoard extends View {
   }
 
   reload(cx) {
+    this.reset(cx);
+    const generation = this.generation;
     cx.spawn(async (cx) => {
       try {
         const r = await this.factory(["status", "--all"]);
+        if (!this.isCurrent(generation, cx)) return this.reload(cx);
         if (r.code !== 0) throw new Error(r.stderr);
         // Who can take tasks, for changing a task's runner.
         const settings = await this.factory(["config"]);
+        if (!this.isCurrent(generation, cx)) return this.reload(cx);
         if (settings.code !== 0) throw new Error(settings.stderr);
         const { roles } = JSON.parse(settings.stdout);
         this.roles = Object.fromEntries(Object.entries(roles ?? {}).filter(([id]) => !["manager", "reviewer"].includes(id)));
@@ -102,6 +114,7 @@ export default class FactoryBoard extends View {
         this.prepareAnswers();
         this.loadReport(cx);
       } catch (e) {
+        if (!this.isCurrent(generation, cx)) return this.reload(cx);
         this.projects ??= [];
         this.error = String(e.message ?? e).trim();
       }
@@ -110,6 +123,8 @@ export default class FactoryBoard extends View {
   }
 
   act(args, cx, then) {
+    this.reset(cx);
+    const generation = this.generation;
     if (this.busy) return;
     this.busy = true;
     this.error = "";
@@ -117,9 +132,13 @@ export default class FactoryBoard extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await this.factory(args);
+        if (!this.isCurrent(generation, cx)) return;
         if (r.code === 0) then?.();
         else this.error = (r.stderr || r.stdout).trim();
-      } catch (e) { this.error = String(e.message ?? e); }
+      } catch (e) {
+        if (!this.isCurrent(generation, cx)) return;
+        this.error = String(e.message ?? e);
+      }
       this.busy = false;
       this.reload(cx);
     });
@@ -127,6 +146,7 @@ export default class FactoryBoard extends View {
 
   // An answer box for each question. Inputs can't be made while rendering, so reload() calls this.
   prepareAnswers() {
+    if (this.follow) return;
     for (const { project, ...rest } of this.projects) for (const m of managersOf(rest)) {
       const key = `${project}/${m.id}`;
       if (!m.question || this.answers.has(key)) continue;
@@ -137,6 +157,7 @@ export default class FactoryBoard extends View {
   }
 
   sendAnswer(project, id, cx) {
+    if (this.follow) return;
     const { input } = this.answers.get(`${project}/${id}`), text = input.value().trim();
     if (text) this.act(["answer", "--project", project, "--manager", id, "--", text], cx, () => input.set_value(""));
   }
@@ -148,6 +169,7 @@ export default class FactoryBoard extends View {
   }
 
   sendMessage(cx) {
+    if (this.follow) return;
     const text = this.message.value().trim(), project = this.current();
     if (!text || !project || this.sending) return;
     const to = this.addressee(project);
@@ -182,8 +204,42 @@ export default class FactoryBoard extends View {
     else if (props()?.page) showTerminal();
   }
 
+  wanted() {
+    return this.follow ? projectManager()?.project?.project : this.shown;
+  }
+
+  // Another project is wanted than the one the state belongs to.
+  stale() {
+    return this.follow && this.wanted() !== this.followed;
+  }
+
+  // The follow board forgets the project before. Called from tasks and events, never while drawing.
+  reset(cx) {
+    if (!this.stale()) return;
+    this.followed = this.wanted();
+    this.generation++;
+    this.picked = this.report = this.tab = this.armed = this.sector = null;
+    this.to = LEAD;
+    this.archived = this.creating = this.busy = this.sending = false;
+    this.error = "";
+    cx.notify();
+  }
+
   current() {
-    return this.projects?.find((p) => p.project === this.shown) ?? (props()?.project ? null : this.projects?.[0]);
+    const name = this.wanted();
+    return this.projects?.find((p) => p.project === name) ?? (this.follow || props()?.project ? null : this.projects?.[0]);
+  }
+
+  isCurrent(generation, cx) {
+    this.reset(cx);
+    return !this.follow || generation === this.generation;
+  }
+
+  // The app's badge: what waits on the person, in every project.
+  count() {
+    if (!this.projects) return;
+    const live = liveAgents(), waiting = this.projects.reduce((n, p) => n + waitingIn(p, live), 0);
+    if (waiting !== this.badge) { this.badge = waiting; setBadge(waiting ? String(waiting) : null); }
   }
 
   task() {
@@ -191,6 +247,7 @@ export default class FactoryBoard extends View {
   }
 
   pick(id, cx) {
+    this.reset(cx);
     this.picked = this.picked === id ? null : id;
     this.tab = null;
     this.report = null;
@@ -200,14 +257,16 @@ export default class FactoryBoard extends View {
 
   // The worker's report: the one in its folder while it is still there, else the copy kept with the project.
   loadReport(cx) {
+    this.reset(cx);
     const project = this.current(), id = this.picked;
     if (!project || !id) return;
+    const generation = this.generation;
     cx.spawn(async (cx) => {
       let text = null;
       for (const file of [`${project.workspace}/${id}/.factory-report.md`, `${home()}/.local/state/factory/${project.project}/${id}.report.md`]) {
         text ??= await readTextFile(file).catch(() => null);
       }
-      if (this.picked !== id || this.report === (text ?? "")) return;
+      if (!this.isCurrent(generation, cx) || this.picked !== id || this.report === (text ?? "")) return;
       this.report = text ?? "";
       cx.notify();
     });
@@ -240,10 +299,12 @@ export default class FactoryBoard extends View {
 
   // Runs a command on the second click within four seconds, so a stray one never stops an agent.
   twice(id, args, cx) {
+    this.reset(cx);
+    const generation = this.generation;
     if (this.armed === id) { this.armed = null; return this.act(args, cx); }
     this.armed = id;
     cx.notify();
-    cx.timer.after(4000, (cx) => { if (this.armed === id) { this.armed = null; cx.notify(); } });
+    cx.timer.after(4000, (cx) => { if (this.isCurrent(generation, cx) && this.armed === id) { this.armed = null; cx.notify(); } });
   }
 
   confirm(id, label, sure, args) {
@@ -383,12 +444,9 @@ export default class FactoryBoard extends View {
   }
 
   render() {
-    const t = theme(), project = this.current(), pinned = Boolean(props()?.project);
-    const live = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x]));
-    const stuck = (task) => ["blocked", "error"].includes(live.get(agentOf(task))?.status);
-    const waitingIn = (p) => managersOf(p).filter((m) => m.question && m.question.with !== "jiyu").length + p.tasks.filter(stuck).length;
-    const waiting = (this.projects ?? []).reduce((n, p) => n + waitingIn(p), 0);
-    if (!checking() && waiting !== this.badge) { this.badge = waiting; setBadge(waiting ? String(waiting) : null); }
+    // A stale board shows the project's name only, until reset() ran.
+    const t = theme(), project = this.current(), pinned = Boolean(props()?.project || props()?.follow), stale = this.stale();
+    const live = liveAgents(), stuck = (task) => isStuck(task, live);
 
     const wide = this.width >= 900;
     const groups = Object.fromEntries(COLUMNS.map((c) => [c.id, []]));
@@ -398,31 +456,32 @@ export default class FactoryBoard extends View {
     const to = project ? this.addressee(project) : null, manager = live.get(to?.terminal), managers = project ? managersOf(project) : [], task = this.task();
     const busyAgents = (project?.tasks ?? []).filter((x) => live.get(agentOf(x))?.status === "working").length;
 
-    const root = v_flex().id("factory-board").size_full().min_h(0).p(14).gap(12).bg(t.background).text_color(t.foreground)
+    const root = v_flex().id("factory-board").size_full().min_h(0).p(14).when(this.follow, (el) => el.pt(16)).gap(12).bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
       .when(Boolean(props()?.page), (el) => el.rounded(10).border_1().border_color(t.border))
       .on_size_change((size, cx) => { this.width = size.width / settings().zoom; this.height = size.height / settings().zoom; cx.notify(); })
-      .child(h_flex().flex_none().gap(8).items_center()
-        .children(pinned ? [...(project?.logo ? [image(project.logo).size(18).flex_none().rounded(4)] : []), div().text_size(14).font_semibold().child(this.shown)] : (this.projects ?? []).map((p) =>
+      .child(h_flex().flex_none().gap(8).items_center().when(this.follow, (el) => el.h(28))
+        .children(pinned ? [...(project?.logo ? [image(project.logo).size(18).flex_none().rounded(4)] : []), div().text_size(14).font_semibold().child(project?.project ?? "")] : (this.projects ?? []).map((p) =>
           h_flex().id(`project-${p.project}`).h(28).px(10).gap(6).items_center().flex_none().rounded(7).text_size(12.8).cursor_pointer()
             .bg(p === project ? t.selected : t.background).text_color(p === project ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { this.shown = p.project; this.picked = null; this.archived = false; this.creating = false; this.error = ""; cx.notify(); })
-            .when(waitingIn(p) > 0, (el) => el.child(div().size(6).rounded(3).bg(t.blocked)))
+            .when(waitingIn(p, live) > 0, (el) => el.child(div().size(6).rounded(3).bg(t.blocked)))
             .when(Boolean(p.logo), (el) => el.child(image(p.logo).size(16).flex_none().rounded(4)))
             .child(p.project)))
         .child(div().flex_1())
         .when(Boolean(project) && this.width >= 420, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim)
           .child(`${busyAgents} of ${project.maxWorkers} agents working · ${project.runs} of ${project.maxRuns} launches`)))
-        .when(shelved > 0 || this.archived, (el) => el.child(this.button("archived", this.archived ? "Back to the board" : `Archived ${shelved}`, (_e, cx) => { this.archived = !this.archived; this.picked = null; cx.notify(); })))
+        .when(!stale && (shelved > 0 || this.archived), (el) => el.child(this.button("archived", this.archived ? "Back to the board" : `Archived ${shelved}`, (_e, cx) => { this.archived = !this.archived; this.picked = null; cx.notify(); })))
         .when(!pinned && !this.creating, (el) => el.child(this.button("new", "New factory", (_e, cx) => { this.creating = true; this.sector = null; this.error = ""; this.name.focus(); cx.notify(); }))));
 
+    if (stale) return root;
     if (this.error) root.child(div().w_full().flex_none().whitespace_normal().text_size(12).text_color(t.blocked).child(this.error));
     if (this.creating) return root.child(this.form());
     if (!this.projects) return root;
     if (!project) return root.child(div().text_size(12.8).text_color(t.muted).child("No factories yet. Start one with New factory."));
 
     // A question gets the room the tasks don't need: all of it on an empty board, else about half.
-    const asking = managers.filter((m) => m.question), empty = !this.archived && !onBoard;
+    const asking = this.follow ? [] : managers.filter((m) => m.question), empty = !this.archived && !onBoard;
     const room = Math.max(120, ((empty ? this.height - 170 : this.height * 0.55) / Math.max(1, asking.length)) - 90);
     for (const m of asking) root.child(this.question(project, m, room));
     if (project.status === "finished") root.child(div().w_full().flex_none().text_size(12.8).text_color(t.muted).child(project.summary));
@@ -431,9 +490,11 @@ export default class FactoryBoard extends View {
       .when(wide, (el) => el.h_full()).when(!wide, (el) => el.w_full().overflow_y_scrollbar())
       .children(shownColumns.map((c) => this.column(c, groups[c.id], live, wide, project)))
       .when(!this.archived && !onBoard, (el) => el.child(div().text_size(12.8).text_color(t.muted).child(shelved ? "Every task is archived." : "No tasks yet. The manager adds them once it has a plan.")));
-    return root
+    root
       .child(h_flex().flex_1().min_h(0).w_full().gap(12).items_start()
-        .when(wide || !task, (el) => el.child(board)).when(Boolean(task), (el) => el.child(this.details(task, project, live, wide))))
+        .when(wide || !task, (el) => el.child(board)).when(Boolean(task), (el) => el.child(this.details(task, project, live, wide))));
+    if (this.follow) return root;
+    return root
       .when(managers.length > 1, (el) => el.child(h_flex().flex_none().flex_wrap().gap(4).items_center()
         .child(div().flex_none().pr(4).text_size(11.5).text_color(t.dim).child("Message"))
         .children(managers.map((m) => h_flex().id(`to-${m.id}`).h(24).px(8).gap(6).flex_none().items_center().rounded(6).border_1().text_size(12).cursor_pointer()

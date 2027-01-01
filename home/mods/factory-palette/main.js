@@ -48,6 +48,8 @@ export default class FactoryPalette extends View {
     const projects = spaces().map((s) => ({ id: `project-${s.id}`, project: true, label: s.name, icon: I("folder"), words: "go to project", status: s.status, note: s.active ? "current" : s.machine ?? null,
       run: () => {
         if (s.id === shared("factory.status")?.jiyu?.space) return run("factory-status.home");
+        const project = shared("factory.status")?.projects?.[s.id];
+        if (project) return run(`factory-status.project/${project}/manager`);
         run("space.select", { id: s.id });
         if (find(layout(), "main-stack")) run("layout.select", { stack: "main-stack", child: "work" });
       } }));

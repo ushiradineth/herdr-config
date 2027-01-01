@@ -11,7 +11,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, terminals, setAgentOrder, panes, machines, run, openOverlay, theme, layout, window, home, props, shared, setShared, nextCommand, updates, settings, exec, checking } from "herdr";
-import { here, showAgent, managerOf, chatInFront } from "./where.js";
+import { here, showAgent, managerOf, chatInFront, rememberCenter } from "./where.js";
 import { confirmed, lifeCommand, lifeTerminals, openLife } from "./life.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -211,8 +211,8 @@ export default class FactorySidebar extends View {
   navPart(t, compact) {
     const onBoard = stack()?.active === "factory", space = shared("factory.status")?.jiyu?.space;
     const homeView = shared("factory.home.view"), lifeChat = homeView?.life && panes().some((p) => p.pane === homeView.pane && spaces().some((s) => s.active && s.tabs.some((t) => t.active && t.id === p.tab)));
-    const jiyu = this.jiyu(), atHome = !onBoard && !lifeChat && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
-    const board = () => { if (!onBoard) run("layout.select", { stack: "main-stack", child: "factory" }); };
+    const jiyu = this.jiyu(), atHome = !onBoard && (stack()?.active !== "project" || shared("factory.project")?.chat === "jiyu") && !lifeChat && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
+    const board = () => { if (!onBoard) { rememberCenter(); run("layout.select", { stack: "main-stack", child: "factory" }); } };
     // Questions and stuck agents; the status bar reads them from the factory.
     const status = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x.status]));
     const waiting = (shared("factory.status")?.waits ?? []).filter((x) => x === null || NEEDS.includes(status.get(x))).length;
@@ -348,6 +348,8 @@ export default class FactorySidebar extends View {
   openProject(space) {
     const lead = this.lead(space);
     if (lead) return showAgent(lead.address);
+    const project = shared("factory.status")?.projects?.[space.id];
+    if (project) return run(`factory-status.project/${project}/manager`);
     run("space.select", { id: space.id });
     showWork();
   }
@@ -471,7 +473,7 @@ export default class FactorySidebar extends View {
     // A sector shows once something is in it; with nothing at all, the first one offers a new factory.
     return v_flex().gap(6).children(groups.filter((g) => g.own.length || (!list.length && g === groups[0])).map(({ id, name, own }) => v_flex()
       .child(this.section(t, name, `sector:${id}`, own.some((s) => NEEDS.includes(s.status)), { label: "New factory",
-        run: () => { setShared("factory.creating", id || true); run("layout.select", { stack: "main-stack", child: "factory" }); run("factory-board.focus"); } }))
+        run: () => { setShared("factory.creating", id || true); rememberCenter(); run("layout.select", { stack: "main-stack", child: "factory" }); run("factory-board.focus"); } }))
       .children(this.folded.has(`sector:${id}`) ? [] : own.flatMap(row))));
   }
 
