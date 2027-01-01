@@ -20,6 +20,9 @@ says yes, Jiyu runs `factory upload`. Never push another way.
 
 ## Loop
 
+If factory holds a command for work hours, end your turn: it starts by itself and you get a summary.
+Editing drops that held command; start the edited task again yourself.
+
 1. Decide what done means for the brief and which parts are needed. Give a real unknown to a
    `planner` first; skip that when the path is clear.
 2. In an existing repository, read its AGENTS.md and README first, keep its conventions, and set the

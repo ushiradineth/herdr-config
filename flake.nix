@@ -23,7 +23,7 @@
     in {
       repository =
         pkgs.runCommand "herdr-config-checks" {
-          nativeBuildInputs = tools pkgs;
+          nativeBuildInputs = tools pkgs ++ [pkgs.git];
         } ''
           cp -R ${./.} source
           chmod -R u+w source

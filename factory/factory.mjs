@@ -21,13 +21,15 @@ function mergeConfig(base, local) {
   }
   return merged;
 }
-function readConfig(file, optional = false) {
+function readConfig(file, optional = false, base = {}) {
   try {
     const value = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!object(value)) throw new Error("expected a JSON object");
     if (Object.hasOwn(value, "sectors") && (!object(value.sectors) || !Object.keys(value.sectors).length)) {
       throw new Error("sectors must be a non-empty object");
     }
+    const merged = mergeConfig(base, value);
+    if (Object.hasOwn(merged, "work")) validateWork(merged.work, merged.sectors);
     return value;
   } catch (e) {
     if (optional && e.code === "ENOENT") return {};
@@ -36,7 +38,8 @@ function readConfig(file, optional = false) {
   }
 }
 const configFile = process.env.FACTORY_CONFIG ?? path.join(HERE, "config.json");
-const config = mergeConfig(readConfig(configFile), readConfig(path.join(path.dirname(configFile), "config.local.json"), true));
+const baseConfig = readConfig(configFile);
+const config = mergeConfig(baseConfig, readConfig(path.join(path.dirname(configFile), "config.local.json"), true, baseConfig));
 const PROJECTS = expand(config.projectsDir);
 const WORKSPACES = canonicalPath(expand(config.workspacesDir));
 const STATE = expand(config.stateDir);
@@ -51,6 +54,22 @@ const refuse = (message) => { throw new Refusal(message); };
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const say = (text) => process.stdout.write(`${text}\n`);
 const quote = (word) => (/^[\w.,:/@-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
+
+function validateWork(work, sectors) {
+  const bad = (text) => { throw new Error(text); };
+  const time = (x) => typeof x === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(x);
+  const percent = (x) => Number.isFinite(x) && x >= 0 && x <= 100;
+  if (!object(work)) bad("Work must be an object.");
+  if (typeof work.sector !== "string" || !object(sectors) || !Object.hasOwn(sectors, work.sector)) bad("Work sector must be an id from sectors.");
+  if (!Array.isArray(work.days) || !work.days.length || new Set(work.days).size !== work.days.length || work.days.some((d) => !Number.isInteger(d) || d < 1 || d > 7)) bad("Work days must be distinct numbers from 1 (Monday) to 7 (Sunday).");
+  if (!time(work.from) || !time(work.to) || work.from >= work.to) bad("Work from and to must be HH:MM, with from before to.");
+  try {
+    if (typeof work.zone !== "string" || !work.zone) throw new Error();
+    new Intl.DateTimeFormat("en", { timeZone: work.zone }).format();
+  } catch { bad("Work zone must be a known time zone."); }
+  if (!object(work.others) || !percent(work.others.seven_day)) bad("Work others.seven_day must be a percentage from 0 to 100.");
+  if (!object(work.others.before) || !time(work.others.before.from) || work.others.before.from >= work.from || !percent(work.others.before.five_hour)) bad("Work others.before needs a from time before work and a five_hour percentage from 0 to 100.");
+}
 
 let uploadCommand = false;
 function exec(cmd, args, options = {}) {
@@ -595,6 +614,20 @@ const PLANS = { claude: "Claude", codex: "Codex" };
 const READINGS = `${STATE}-limits`;
 const MINUTE = 60_000;
 const stopAt = (window) => config.stopAt?.[window] ?? 100;
+export function projectStopAt(project, window, now = Date.now()) {
+  const usual = stopAt(window);
+  if (!config.work || !project || sectorIn(load(project)) === config.work.sector) return usual;
+  if (window === "seven_day") return Math.min(usual, config.work.others.seven_day);
+  const wall = workWall(now);
+  return config.work.days.includes(wall.day) && wall.time >= config.work.others.before.from && wall.time < config.work.from
+    ? Math.min(usual, config.work.others.before.five_hour) : usual;
+}
+function projectReset(project, window, reading, line = stopAt) {
+  if (config.work && project && window === "five_hour" && projectStopAt(project, window) < stopAt(window) && line(window) < stopAt(window) && reading.used < stopAt(window)) {
+    return Math.min(reading.resets, workClock(Date.now()).next);
+  }
+  return reading.resets;
+}
 const windowReading = (used, resets, at) => (Number.isFinite(used) && Number.isFinite(resets) && Number.isFinite(at)
   ? { used: Math.round(used), resets: resets * 1000, at } : undefined);
 
@@ -696,35 +729,35 @@ const ago = (ms) => {
   const min = Math.max(0, Math.round((Date.now() - ms) / MINUTE));
   return min < 60 ? `${min}m ago` : min < 48 * 60 ? `${Math.floor(min / 60)}h ago` : `${Math.floor(min / 1440)}d ago`;
 };
-const planText = (windows) => Object.entries(WINDOWS).map(([w, { short }]) => {
+const planText = (windows, project) => Object.entries(WINDOWS).map(([w, { short }]) => {
   const r = windows[w];
   return `${short} ${{ unknown: () => "unknown", fresh: () => "fresh", room: () => `${r.used}%`,
-    stale: () => `unknown (${r.used}%, ${ago(r.at)})`, over: () => `${r.used}% (${ago(r.at)}, resets ${clock(r.resets)})` }[judge(r, stopAt(w))]()}`;
+    stale: () => `unknown (${r.used}%, ${ago(r.at)})`, over: () => `${r.used}% (${ago(r.at)}, resets ${clock(r.resets)})` }[judge(r, projectStopAt(project, w))]()}`;
 }).join(", ");
-const limitsText = () => {
-  const all = readings(), lines = Object.entries(WINDOWS).map(([w, { short }]) => `${short} ${stopAt(w)}%`).join(", ");
-  return `Limits (new work stops at ${lines}). ${Object.entries(PLANS).map(([cli, name]) => `${name}: ${planText(all[cli])}`).join(". ")}.`;
+const limitsText = (project) => {
+  const all = readings(), lines = Object.entries(WINDOWS).map(([w, { short }]) => `${short} ${projectStopAt(project, w)}%`).join(", ");
+  return `Limits (new work stops at ${lines}). ${Object.entries(PLANS).map(([cli, name]) => `${name}: ${planText(all[cli], project)}`).join(". ")}.`;
 };
 
 // Known to be below its lines.
-function hasRoom(windows) {
-  const states = Object.keys(WINDOWS).map((w) => judge(windows[w], stopAt(w)));
+function hasRoom(windows, project) {
+  const states = Object.keys(WINDOWS).map((w) => judge(windows[w], projectStopAt(project, w)));
   return !states.includes("over") && !states.includes("stale") && !states.every((s) => s === "unknown");
 }
 // Where else the work could go. Only a plan known to have room is offered.
 function elsewhere(project, cli, all, swap) {
   const other = cli === "codex" ? "claude" : "codex";
-  if (!hasRoom(all[other])) {
-    const full = Object.keys(WINDOWS).some((w) => judge(all[other][w], stopAt(w)) === "over");
-    return `${full ? `${PLANS[other]} has no room either` : `What ${PLANS[other]} has left is unknown`} (${planText(all[other])}).`;
+  if (!hasRoom(all[other], project)) {
+    const full = Object.keys(WINDOWS).some((w) => judge(all[other][w], projectStopAt(project, w)) === "over");
+    return `${full ? `${PLANS[other]} has no room either` : `What ${PLANS[other]} has left is unknown`} (${planText(all[other], project)}).`;
   }
   const roles = Object.entries(config.roles).filter(([, r]) => allowed(r, project));
   if (cli === "codex") {
     const stand = roles.find(([, r]) => r.standsIn === "codex")?.[0];
-    return stand && `For hard work: ${swap(stand)} (Claude: ${planText(all.claude)}).`;
+    return stand && `For hard work: ${swap(stand)} (Claude: ${planText(all.claude, project)}).`;
   }
   const codex = roles.filter(([, r]) => r.cli === "codex");
-  return codex.length ? [`Codex has room (${planText(all.codex)}):`, ...codex.map(([name, r]) => `  ${swap(name)}   (${r.use})`)].join("\n") : undefined;
+  return codex.length ? [`Codex has room (${planText(all.codex, project)}):`, ...codex.map(([name, r]) => `  ${swap(name)}   (${r.use})`)].join("\n") : undefined;
 }
 // Refuses work on a plan that is at its line: the stop lines for a new start, 100% for what finishes one.
 function needRoom(cli, { values, command, flags = [], cant, line = () => 100, swap, project }) {
@@ -732,13 +765,14 @@ function needRoom(cli, { values, command, flags = [], cant, line = () => 100, sw
   const all = readings(), over = Object.keys(WINDOWS).filter((w) => judge(all[cli]?.[w], line(w)) === "over");
   if (!over.length) return;
   const again = [SELF, ...command.map(quote), ...[...flags, "project"].flatMap((f) => (values[f] === undefined ? [] : [`--${f}`, quote(values[f])]))].join(" ");
-  const free = Math.max(...over.map((w) => all[cli][w].resets));
+  const free = Math.max(...over.map((w) => projectReset(project, w, all[cli][w], line)));
   // wait --reset goes by the task's own runner, so it is no help for one named here.
   const wait = !values.role && !values.model && !["sync", "dig"].includes(command[0]) && free - Date.now() <= LONGEST_WAIT
     ? `Or wait: ${SELF} wait --reset${projectFlag(values)} (${clock(free)}).` : `Or wait until ${clock(free)}.`;
   refuse([...over.map((w) => {
     const r = all[cli][w];
-    return `${PLANS[cli]} is at ${r.used}% of its ${WINDOWS[w].name} limit, read at ${clock(r.at)} (${ago(r.at)}). It resets ${clock(r.resets)}.`;
+    const before = projectReset(project, w, r, line) < r.resets;
+    return `${PLANS[cli]} is at ${r.used}% of its ${WINDOWS[w].name} limit, read at ${clock(r.at)} (${ago(r.at)}). ${before ? `The before-work limit ends ${workEnd(projectReset(project, w, r, line))}.` : `It resets ${clock(r.resets)}.`}`;
   }), `So ${cant}.`, swap && elsewhere(project, cli, all, (role) => swap(role, again)), wait,
   `To go ahead anyway: ${again} --anyway`].filter(Boolean).join("\n"));
 }
@@ -807,7 +841,7 @@ function codexLog(dir, since) {
 }
 // The cut-off that stopped the agent in this slot, or null. Nothing is one without its record and a clear
 // log, or while hc says it works.
-function cutOff(project, task, slot, live = liveTerminals()) {
+function cutOff(project, task, slot, live = liveTerminals(), limits = true) {
   const on = task.sessions?.[slot];
   if (!on || on.cli === "opencode" || (task[slot] && task[slot] !== on.terminal) || wordOf(live.get(task[slot])) === "working") return null;
   try {
@@ -815,7 +849,7 @@ function cutOff(project, task, slot, live = liveTerminals()) {
     const file = on.cli === "claude" ? path.join(sessionDir(dir), `${on.id}.jsonl`) : codexLog(dir, on.at);
     const cut = file && (on.cli === "claude" ? claudeCut : codexCut)(linesFromEnd(file));
     if (!cut || cut.at <= on.told) return null; // told to continue since
-    if (!cut.resets) {
+    if (!cut.resets && limits) {
       // The log doesn't say: take the full window that was running then, the later one of two.
       // Failing to find it leaves the reset unknown; the cut-off stands.
       const windows = safely(() => (on.cli === "claude" ? claudeReadings() : codexWindows(lastCodexLimits(file))));
@@ -831,7 +865,7 @@ function cutOff(project, task, slot, live = liveTerminals()) {
 // A role on the other plan for the same work, offered only when that plan is known to have room.
 function otherRole(project, task, cli) {
   const other = cli === "codex" ? "claude" : "codex";
-  if (!hasRoom(readings()[other])) return null;
+  if (!hasRoom(readings()[other], project)) return null;
   const roles = Object.entries(config.roles).filter(([, r]) => r.cli === other && r.prompt === config.roles[task.role]?.prompt && allowed(r, project));
   return (cli === "codex" ? roles.find(([, r]) => r.standsIn === "codex") : roles.at(-1))?.[0];
 }
@@ -866,11 +900,13 @@ const commands = {};
 
 commands.config = () => say(JSON.stringify(config));
 
-commands.limits = ({ positionals: [what] }) => {
+commands.limits = ({ values, positionals: [what] }) => {
   // Runs inside every Claude session: it says nothing and never fails.
   if (what === "record") { try { record(); } catch {} return; }
   if (what) refuse(`Usage: ${SELF} limits`);
-  say(limitsText());
+  let project = values.project;
+  if (config.work && !project) { try { project = currentProject(); } catch (e) { if (!(e instanceof Refusal)) throw e; } }
+  say(limitsText(project));
 };
 
 // The PreToolUse hook of a manager listed in "pushes". It stays silent for anything that isn't a push;
@@ -894,6 +930,7 @@ commands.new = ({ values, positionals: [name] }) => {
   const repo = path.join(PROJECTS, name);
   if (fs.existsSync(repo)) refuse(`${repo} already exists. To put it under a manager: ${SELF} adopt ${name} --brief "..."`);
   const sector = sectorOf(values.sector);
+  refuseHeld(name, sector);
   expectFree(name);
   fs.mkdirSync(repo, { recursive: true });
   git(repo, "init", "-q", "-b", "main");
@@ -914,6 +951,66 @@ function sectorOf(id) {
 }
 // The sector a project is under: one that was taken out of the configuration counts as the first.
 const sectorIn = (state) => (Object.keys(config.sectors).includes(state.sector) ? state.sector : sectorOf());
+
+const workFormatter = config.work && new Intl.DateTimeFormat("en-GB", {
+  timeZone: config.work.zone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+function workWall(now) {
+  const parts = Object.fromEntries(workFormatter.formatToParts(now).map((p) => [p.type, p.value]));
+  return { day: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(parts.weekday) + 1, time: `${parts.hour}:${parts.minute}` };
+}
+function workClock(now) {
+  const inside = (at) => {
+    const wall = workWall(at);
+    return config.work.days.includes(wall.day) && wall.time >= config.work.from && wall.time < config.work.to;
+  };
+  const on = inside(now);
+  // Look at wall-clock minutes, including skipped and repeated minutes at a zone's clock change.
+  let next = Math.floor(now / MINUTE) * MINUTE + MINUTE;
+  while (inside(next) === on) next += MINUTE;
+  return { on, next, until: on ? next : null };
+}
+export function workTime(now = Date.now()) {
+  if (!config.work) return { on: false, until: null, next: null, issue: null, title: null };
+  const clock = workClock(now);
+  const open = loadHome().issues.flatMap((issue) => {
+    if (issue.status !== "handed" || issue.hold) return [];
+    const holders = holdersOf(issue.id).filter(({ state, entry }) => !entry.won && sectorIn(state) === config.work.sector);
+    return holders.length ? [{ issue, at: Math.min(...holders.map(({ entry }) => entry.at ?? Infinity)) }] : [];
+  }).sort((a, b) => Number(Boolean(b.issue.urgent)) - Number(Boolean(a.issue.urgent)) || a.at - b.at);
+  const issue = open[0]?.issue;
+  return { on: clock.on && Boolean(issue), until: clock.until, next: clock.next, issue: issue?.id ?? null, title: issue ? nameOf(issue) : null };
+}
+const workLets = (now = Date.now()) => (loadHome().let ?? []).filter((x) => x.at <= now && now < x.until);
+export function held(project, now = Date.now(), sector) {
+  return Boolean(config.work && workTime(now).on && (sector ?? sectorIn(load(project))) !== config.work.sector && !workLets(now).some((x) => x.project === project));
+}
+const workEnd = (until) => new Intl.DateTimeFormat("en-GB", { timeZone: config.work.zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(until);
+const heldText = (until) => `held until ${workEnd(until)}, starts by itself`;
+function refuseHeld(project, sector) {
+  if (held(project, Date.now(), sector)) refuse(`Held until ${workEnd(workTime().until)} because work comes first.`);
+}
+commands.work = ({ values, positionals: [what, project, ...words] }) => {
+  if (!config.work) return say("Work hours are off; no work setting.");
+  if (!what) {
+    const work = workTime(), waiting = heldCommands();
+    say(`Work hours: ${work.on ? "on" : "off"}${work.until ? ` until ${workEnd(work.until)}` : ""}. Ticket: ${work.issue === null ? "none" : `${work.issue}: ${work.title}`}.`);
+    say(`Held: ${waiting.map((x) => `${x.project}/${x.task.id}: ${x.task.held.command}`).join(", ") || "none"}.`);
+    return say(`Let through: ${workLets().map((x) => `${x.project}: ${x.reason} (until ${workEnd(x.until)})`).join(", ") || "none"}.`);
+  }
+  if (what !== "let" || !project) refuse('Usage: factory work let <project> "<reason>" | --none');
+  if (isWorking()) refuseCaller("Only the person and Jiyu let a project through work hours.");
+  load(project);
+  const work = workTime(), at = Date.now();
+  const reason = values.none ? null : short(words.join(" "), 400, "A reason");
+  if (reason && !work.until) refuse("Let a project through during work hours.");
+  changeHome((home) => {
+    home.let = (home.let ?? []).filter((x) => x.project !== project && x.until > at);
+    if (reason) home.let.push({ project, reason, at, until: work.until });
+  });
+  say(reason ? `${project} is let through until ${workEnd(work.until)}: ${reason}` : `${project} is no longer let through.`);
+  passHeld();
+};
 commands.sector = ({ values, positionals: [id] }) => {
   if (!id) refuse(`Usage: ${SELF} sector <${Object.keys(config.sectors).join("|")}> --project p`);
   const project = currentProject(values.project), sector = sectorOf(id);
@@ -928,6 +1025,7 @@ commands.adopt = ({ values, positionals: [name] }) => {
   if (!brief.trim()) refuse("The brief is empty.");
   const title = cleanTitle(values.title ?? "Manager");
   const sector = sectorOf(values.sector);
+  refuseHeld(name, sector);
   expectFree(name);
   const { repo, main } = existingRepo(values.path ? expand(values.path) : path.join(PROJECTS, name));
   register(name, repo, main, brief, title, { sector, adopted: true });
@@ -1015,6 +1113,7 @@ function tabOf(terminal) {
 // Another manager for one area of the project, with its own session, tasks and questions.
 commands.hire = ({ values, positionals: [id] }) => {
   const project = currentProject(values.project);
+  refuseHeld(project);
   if (!/^[a-z][a-z0-9-]{0,11}$/.test(id ?? "") || id === LEAD) refuse("Manager id: 1-12 of a-z 0-9 -, starting with a letter.");
   const title = cleanTitle(values.title ?? refuse('Pass --title "<job title>" and --duty "<what it is responsible for>".'));
   const duty = values.duty?.trim() || refuse('Pass --duty "<what it is responsible for>".');
@@ -1036,6 +1135,7 @@ commands.retire = ({ values, positionals: [id] }) => {
   const { moved, resting } = mutate(project, (s) => {
     const mine = s.tasks.filter((t) => ownerOf(t) === id), resting = mine.flatMap((t) => [t.terminal, t.reviewer]);
     for (const t of mine) { delete t.manager; t.terminal = null; t.reviewer = null; }
+    for (const t of s.tasks) if (t.held?.manager === id) t.held.manager = LEAD;
     for (const entry of (s.handed ?? []).filter((x) => x.manager === id)) {
       entry.manager = LEAD;
       const lead = s.handed.find((x) => x !== entry && x.issue === entry.issue && (x.manager ?? LEAD) === LEAD);
@@ -1576,7 +1676,8 @@ commands.dig = ({ values, positionals }) => {
   const project = currentProject(values.project), question = positionals.join(" ").trim();
   if (!projects().includes(project)) refuse(`No project "${project}".`);
   if (!question || question.length > DIG_CHARS) refuse(`A question is 1 to ${DIG_CHARS} characters.`);
-  needRoom("claude", { values, command: ["dig", question], cant: "the dig can't start", line: stopAt });
+  refuseHeld(project);
+  needRoom("claude", { project, values, command: ["dig", question], cant: "the dig can't start", line: (w) => projectStopAt(project, w) });
   withLock("", () => {
     const listed = exec("ps", ["-axww", "-o", "command="]).out.split("\n");
     if (listed.filter((line) => line.endsWith(DIG_MARK)).length >= DIGS) refuse("Three are running. Wait for one.");
@@ -1644,6 +1745,7 @@ const changeHome = (fn) => withLock("", () => {
   for (const issue of state.issues) updateIssueNeeds(issue);
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
   fs.renameSync(tmp, homeFile());
+  dropClosedHeld(state);
   return result;
 }, "home.lock");
 // News for Jiyu waits in the state until Jiyu's turn ends, so it never lands in the middle of a
@@ -1719,13 +1821,20 @@ function deliver(now) {
   fs.writeFileSync(lock, String(process.pid));
   try {
     const clocks = new Map();
-    while (carry(clocks)) sleep(3000);
+    while (carry(clocks)) sleep(deliveryPause());
   } finally { fs.rmSync(lock, { force: true }); }
   if (carry()) runDelivery(); // came in while this one was leaving
 }
+export function deliveryPause() {
+  if (!heldCommands().length || jiyuQuestions().length) return 3000;
+  const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
+  const mail = boxes.some((box) => live.has(box.terminal) || fs.existsSync(sentFile(box.project, box.id)));
+  return mail || (fs.existsSync(RING) && jiyuTerminal()) ? 3000 : 15_000;
+}
 // Tries what waits, once. Questions keep it alive even when no agent runs.
-function carry(clocks = new Map()) {
-  let waits = passQuestions(clocks);
+export function carry(clocks = new Map()) {
+  const workWaits = passHeld();
+  let waits = passQuestions(clocks) || workWaits;
   const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
   for (const { project, id, terminal } of boxes) {
     if (!live.has(terminal) && !fs.existsSync(sentFile(project, id))) continue; // not running: a later command looks again
@@ -1862,9 +1971,12 @@ function flush(project, id, live = liveTerminals()) {
 function post(project, id, make) {
   let message;
   mutate(project, (s) => {
-    message = { id: randomUUID(), at: Date.now(), ...make(s) };
+    const content = make(s);
+    if (!content) return;
+    message = { id: randomUUID(), at: Date.now(), ...content };
     (managerRef(s, id).mail ??= []).push(message);
   });
+  if (!message) return { delivered: true, text: "" };
   // Stored is enough to succeed: whatever goes wrong from here, it waits.
   try {
     for (let tries = 0; flush(project, id) === "busy" && tries < 25; tries++) sleep(200); // another is on an older one
@@ -1882,6 +1994,7 @@ function post(project, id, make) {
 }
 // Questions need a clock even when no agent can take mail.
 function deliverable() {
+  if (config.work && (heldCommands().length || projects().some((p) => load(p).workResults?.length || load(p).tasks.some((t) => t.heldRun)))) return true;
   if (jiyuQuestions().length) return true;
   const boxes = mailboxes(), live = boxes.length ? liveTerminals() : null;
   return boxes.some((box) => live.has(box.terminal));
@@ -2179,7 +2292,7 @@ const HOME = {
 commands.home = ({ values, positionals: [what, ...words] }) => {
   if (!what) {
     const { sections, titles, ...home } = loadHome();
-    return say(JSON.stringify({ ...home, jiyu: loadJiyu()?.terminal ?? null, sections: sections.map((id) => ({ id, title: titles[id] ?? SECTIONS[id] })) }, null, 2));
+    return say(JSON.stringify({ ...home, work: config.work ? { ...workTime(), let: workLets() } : null, jiyu: loadJiyu()?.terminal ?? null, sections: sections.map((id) => ({ id, title: titles[id] ?? SECTIONS[id] })) }, null, 2));
   }
   // An approval here counts as the person's, so an agent of a factory can't give one.
   if (what === "answer") return answerCard(words[0], values.answers);
@@ -2375,6 +2488,7 @@ function lookupCaller(until) {
 }
 
 function checksCaller(command, args) {
+  if (command === "work") return args.positionals[0] === "let";
   if (command === "home") return [...Object.keys(HOME), "hand", "hold", "resume", "reject", "done", "answer"].includes(args.positionals[0]);
   return ["dig", "withdraw", "chat", "allow", "deny", "answer", "tell", "send", "raise", "take", "report", "ask", "verdict", "sector"].includes(command) || args.values.sector !== undefined;
 }
@@ -2781,6 +2895,7 @@ function archiveTasks(state, chosen, replacing) {
   }
   for (const task of chosen) {
     resting.push(task.terminal, task.reviewer);
+    delete task.held;
     Object.assign(task, { archived: task.archived ?? Date.now(), terminal: null, reviewer: null, status: { working: "stopped", review: "submitted" }[task.status] ?? task.status });
   }
   return resting;
@@ -2830,7 +2945,7 @@ commands.start = ({ values, positionals: [id], rework }) => {
   if (waiting.length) refuse(`${id} waits for ${waiting.join(", ")}.`);
   const runner = { role: task.role, model: task.model, effort: task.effort };
   const role = setRunner(runner, values, project);
-  needRoom(role.cli, { project, values, command: ["start", id], flags: RUNNER, cant: `${id} can't start there`, line: rework ? undefined : stopAt,
+  needRoom(role.cli, { project, values, command: ["start", id], flags: RUNNER, cant: `${id} can't start there`, line: rework ? undefined : (w) => projectStopAt(project, w),
     swap: (name) => `${SELF} start ${id} --role ${name}${projectFlag(values)}` });
   const last = task.runs?.at(-1);
   if (cut && task.status === "working" && live.has(task.terminal) && last?.role === runner.role && last.model === role.model && last.effort === role.effort) {
@@ -3062,13 +3177,14 @@ function detach(project, id) {
 
 commands.stop = ({ values, positionals: ids }) => {
   const project = currentProject(values.project), state = load(project), me = caller(state); // a manager's --all is its own agents
-  const chosen = values.all ? state.tasks.filter((t) => (t.terminal || t.reviewer) && (!me || ownerOf(t) === me)).map((t) => t.id) : ids;
+  const chosen = values.all ? state.tasks.filter((t) => (t.terminal || t.reviewer || t.held) && (!me || ownerOf(t) === me)).map((t) => t.id) : ids;
   if (!chosen.length && !values.all) refuse("Which task?");
   for (const id of chosen) {
     const task = taskOf(state, id), cut = cutOff(project, task, slotOf(task));
     kill(task.terminal);
     kill(task.reviewer);
     mutate(project, (s) => { const t = taskOf(s, id);
+      delete t.held;
       if (cut) t.usageLimit = cut;
       Object.assign(t, { terminal: null, reviewer: null, launching: false, status: { working: "stopped", review: "submitted" }[t.status] ?? t.status }); });
   }
@@ -3086,14 +3202,16 @@ commands.edit = ({ values, positionals: [id] }) => {
   const linkOnly = linking && !runner && [values.title, spec, after, values.manager, values.branch].every((v) => v === undefined);
   if (!linking && !runner && [values.title, spec, after, values.manager, values.branch].every((v) => v === undefined)) refuse("Change what? --title, --role, --model, --effort, --spec, --spec-file, --after, --no-after, --manager, --branch, --issue <n> or --no-issue \"<why>\".");
   if ([values.title, spec].some((v) => v !== undefined && !v.trim())) refuse("A title or spec can't be empty.");
-  const { task, retired } = mutate(project, (s) => {
+  const { task, retired, wasHeld } = mutate(project, (s) => {
     const task = taskOf(s, id);
+    const wasHeld = Boolean(task.held);
+    delete task.held;
     if (linking) {
       const link = taskLink(s, values, [], true);
       delete task.issue; delete task.noIssue;
       Object.assign(task, link);
     }
-    if (linkOnly) return { task, retired: null };
+    if (linkOnly) return { task, retired: null, wasHeld };
     expectStatus(task, "queued", "stopped", "working", "submitted", "review", "changes", "approved");
     if (task.launching) refuse(`${id} is starting. Try again in a minute.`);
     if (agentOf(task) && liveTerminals().has(agentOf(task))) refuse(`An agent is on ${id}. Run: ${SELF} stop ${id}, then edit and start it again. Its files stay.`);
@@ -3125,9 +3243,10 @@ commands.edit = ({ values, positionals: [id] }) => {
       task.spec = spec;
       if (task.status === "approved") Object.assign(task, { status: "submitted", reviewed: null }); // approved against the old spec
     }
-    return { task, retired };
+    return { task, retired, wasHeld };
   });
   kill(retired);
+  if (wasHeld) say("Held command dropped; the manager starts the edited task again itself.");
   say(`${id}: ${task.title} (${runnerText(task)}${task.after.length ? `, after ${task.after.join(", ")}` : ""}). Next: ${NEXT[task.status]?.(task) ?? `${SELF} status`}`);
 };
 
@@ -3273,10 +3392,98 @@ const NEXT = {
   queued: (t) => `${SELF} start ${t.id}`, stopped: (t) => `${SELF} start ${t.id}`, submitted: (t) => `${SELF} review ${t.id}`,
   approved: (t) => `${SELF} merge ${t.id}`, changes: (t) => `${SELF} rework ${t.id}`,
 };
+
+const heldCommands = () => config.work ? projects().flatMap((project) => load(project).tasks.filter((t) => t.held).map((task) => ({ project, task }))) : [];
+function dropClosedHeld(home) {
+  if (!config.work) return;
+  const closed = new Set(home.issues.filter((i) => i.hold || ["complete", "archived"].includes(i.status)).map((i) => String(i.id)));
+  for (const project of projects()) {
+    if (!load(project).tasks.some((t) => t.held && closed.has(String(t.issue)))) continue;
+    mutate(project, (s) => { for (const t of s.tasks) if (closed.has(String(t.issue))) delete t.held; });
+  }
+}
+export function passHeld() {
+  if (!config.work) return false;
+  dropClosedHeld(loadHome());
+  for (const project of projects()) {
+    if (!load(project).tasks.some((t) => t.heldRun && !running(t.heldRun.pid))) continue;
+    mutate(project, (s) => {
+      for (const t of s.tasks) if (t.heldRun && !running(t.heldRun.pid)) {
+        (s.workResults ??= []).push(`${t.id}: ${t.heldRun.command} may not have started; delivery stopped after claiming it. Check status before starting it again.`);
+        delete t.heldRun;
+      }
+    });
+  }
+  const waiting = heldCommands().sort((a, b) => a.task.held.at - b.task.held.at);
+  const live = waiting.length ? liveTerminals() : null;
+  for (const { project, task } of waiting) {
+    if (held(project)) continue;
+    const claim = withLock(project, () => {
+      const s = load(project);
+      const t = taskOf(s, task.id), h = t.held;
+      if (!h || t.heldRun || held(project) || (s.workRelease && s.workRelease !== process.pid && running(s.workRelease))) return null;
+      const terminal = managerRef(s, h.manager).terminal;
+      if (!live.has(terminal)) return null;
+      return updateState(project, (state) => {
+        const current = taskOf(state, task.id);
+        delete current.held;
+        state.workRelease = process.pid;
+        current.heldRun = { ...h, pid: process.pid };
+        return { ...h, terminal };
+      });
+    });
+    if (!claim) continue;
+    // The claim survives a crash. It is never replayed after an uncertain start.
+    const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), claim.command, ...claim.argv], {
+      encoding: "utf8", env: { ...process.env, FACTORY_PROJECT: project, HC_TERMINAL_ID: claim.terminal }, maxBuffer: 4 << 20,
+    });
+    mutate(project, (s) => {
+      delete taskOf(s, task.id).heldRun;
+      (s.workResults ??= []).push(`${task.id}: ${claim.command} ${result.status === 0 ? "started" : "refused"}: ${(result.stderr || result.stdout || result.error?.message || `exit ${result.status}`).trim()}`);
+    });
+  }
+  for (const project of projects()) {
+    if (!load(project).workResults?.length) continue;
+    post(project, LEAD, (s) => {
+      if (!s.workResults?.length || (s.workRelease && s.workRelease !== process.pid && running(s.workRelease))) return null;
+      const text = `Work hours released held commands:\n${s.workResults.join("\n")}`;
+      delete s.workResults;
+      delete s.workRelease;
+      return { from: SELF, text };
+    });
+  }
+  return heldCommands().length > 0 || projects().some((p) => load(p).tasks.some((t) => t.heldRun));
+}
+
+for (const command of ["start", "submit", "review", "rework", "sync"]) {
+  const run = commands[command];
+  commands[command] = (args) => {
+    if (!config.work) return run(args);
+    const project = currentProject(args.values.project);
+    if (!held(project)) return run(args);
+    const state = load(project), task = taskOf(state, args.positionals[0]);
+    if (command === "start") {
+      const live = liveTerminals();
+      const cut = !args.rework && !task.launching && cutOff(project, task, "terminal", live, false);
+      if (!(task.status === "working" && (cut || !live.has(task.terminal)))) expectStatus(task, "queued", "stopped");
+      else expectOpen(task);
+    } else if (command === "review") {
+      if (!(task.status === "review" && !liveTerminals().has(task.reviewer))) expectStatus(task, "submitted");
+      else expectOpen(task);
+    } else expectStatus(task, ...(command === "submit" ? ["working"] : ["changes", "approved"]));
+    const work = workTime();
+    const argv = args.argv ?? [...args.positionals, ...Object.entries(args.values).flatMap(([key, value]) => Array.isArray(value) ? value.flatMap((v) => [`--${key}`, v]) : value === true ? [`--${key}`] : value === false ? [] : [`--${key}`, value])];
+    mutate(project, (s) => {
+      taskOf(s, task.id).held = { command, argv, at: Date.now(), until: work.until, manager: caller(s) ?? chosenManager(s, args.values) };
+    });
+    runDelivery();
+    say(`Held until ${workEnd(work.until)} because work comes first. It starts by itself; end your turn.`);
+  };
+}
 function describe(state, live, archived = false) {
   const lines = [`${state.project}: ${state.status}, ${active(state, live).length}/${state.maxWorkers} agents working, ${state.runs}/${state.maxRuns} launches used. Check: ${state.check ?? "none set"}`];
   const me = caller(state), hired = state.managers ?? [];
-  lines.push(limitsText());
+  lines.push(limitsText(state.project));
   if (hired.length) for (const m of managersOf(state)) lines.push(`* ${titleOf(m)} (${m.id}${m.id === me ? ", you" : ""}${m.terminal ? ` ${m.terminal}` : ""}${live.has(m.terminal) ? "" : ", not running"}): ${m.duty ?? "leads, and has everything else"}${m.summary ? ` | finished: ${m.summary}` : ""}`);
   if (state.question) lines.push(`Waiting on ${state.question.with === "jiyu" ? "Jiyu" : "the person"}: ${agentText(state.question)}`);
   for (const m of hired) if (m.question) lines.push(`${titleOf(m)} is waiting on ${m.question.with === "jiyu" ? "Jiyu" : "the person"}: ${agentText(m.question)}`);
@@ -3295,6 +3502,7 @@ function describe(state, live, archived = false) {
     else if (t.status === "review" && RESTING.has(word)) next = `no verdict yet: hc read ${address} --lines 60`;
     if (hired.length && me && ownerOf(t) !== me) next = `${titleOf(managerRef(state, t.manager))}'s task`; // not the caller's to move
     else if (hired.length && !me) next = [`${titleOf(managerRef(state, t.manager))}'s`, next].filter(Boolean).join(": ");
+    if (t.held) next = heldText(t.held.until);
     lines.push(`- ${t.id} [${t.status}${address ? ` ${address} ${word ?? "starting"}` : ""}] ${t.title} (${runnerText(t)}${t.branch ? `, branch ${t.branch}` : ""})${next ? ` -> ${next}` : ""}`);
     if (t.status === "changes" && t.notes) lines.push(`  ${t.notes.replace(/\n/g, "\n  ")}`);
   }
@@ -3310,7 +3518,7 @@ commands.status = ({ values }) => {
     const live = liveTerminals();
     return say(JSON.stringify(projects().map((p) => {
       const s = load(p);
-      return { ...s, workspace: path.join(WORKSPACES, p), performance: performance(s), tasks: s.tasks.map((t) => ({
+      return { ...s, ...(config.work ? { held: held(p) } : {}), workspace: path.join(WORKSPACES, p), performance: performance(s), tasks: s.tasks.map((t) => ({
         ...t, issue: t.issue ?? null, noIssue: t.noIssue ?? null, since: t.since ?? null,
         modelName: t.runs?.at(-1)?.model ?? t.model ?? config.roles[t.role]?.model ?? null,
         manager: ownerOf(t), liveTerminal: live.has(agentOf(t)) ? agentOf(t) : null,
@@ -3323,7 +3531,7 @@ commands.status = ({ values }) => {
 };
 
 // When the next limit reset lets one of this manager's tasks go on, or undefined.
-function nextReset(state, me) {
+export function nextReset(state, me) {
   const live = liveTerminals(), all = readings(), times = [];
   for (const t of state.tasks) {
     if (t.archived || t.status === "done" || ownerOf(t) !== me) continue;
@@ -3336,8 +3544,9 @@ function nextReset(state, me) {
     if (t.status === "approved" || (t.status === "queued" && t.after.some((d) => taskOf(state, d).status !== "done"))) continue;
     const reviewing = t.status === "submitted" || t.status === "review", starting = ["queued", "stopped", "working"].includes(t.status);
     const cli = (reviewing ? config.roles.reviewer : config.roles[t.role])?.cli;
-    const held = Object.keys(WINDOWS).filter((w) => judge(all[cli]?.[w], starting ? stopAt(w) : 100) === "over");
-    if (held.length) times.push(Math.max(...held.map((w) => all[cli][w].resets)) + MINUTE);
+    const line = (w) => starting ? projectStopAt(state.project, w) : 100;
+    const held = Object.keys(WINDOWS).filter((w) => judge(all[cli]?.[w], line(w)) === "over");
+    if (held.length) times.push(Math.max(...held.map((w) => projectReset(state.project, w, all[cli][w], line))) + MINUTE);
   }
   return times.filter((at) => at > Date.now()).sort((a, b) => a - b)[0];
 }
@@ -3345,6 +3554,11 @@ function nextReset(state, me) {
 // Blocks until an agent has news, so the manager's turn only ends when the person is needed.
 commands.wait = ({ values }) => {
   const project = currentProject(values.project), state = load(project), me = chosenManager(state, values);
+  const mine = state.tasks.filter((t) => !t.archived && t.status !== "done" && ownerOf(t) === me);
+  if (config.work && mine.length && mine.every((t) => t.held) && !active(state, liveTerminals()).some((t) => ownerOf(t) === me)) {
+    say(`Only held tasks remain: ${heldText(mine[0].held.until)}.`);
+    return commands.status({ values });
+  }
   if (values.reset) {
     const until = nextReset(state, me);
     if (until - MINUTE - Date.now() > LONGEST_WAIT) refuse(`The next reset that holds work back is ${clock(until - MINUTE)}, more than 6 hours away. Not waiting for it.`);
@@ -3483,6 +3697,7 @@ function main([command, ...argv]) {
   const args = parseArgs({ args: argv, allowPositionals: true, options: {
     branch: text, message: text, pattern: text, dry: flag, project: text, base: text, brief: text, "brief-file": text, title: text, role: text, spec: text, "spec-file": text, after: { type: "string", multiple: true },
     to: text, questions: text, answers: text, notes: text, runs: text, workers: text, model: text, effort: text, manager: text, duty: text, repo: text, path: text, check: text, due: text, next: text, issue: text, "no-issue": text, task: text, also: flag, from: text, replaces: { type: "string", multiple: true }, sector: text, needs: flag, ready: flag, weakness: text, evidence: text, change: text, result: text, now: flag, anyway: flag, reset: flag, none: flag, detach: flag, "no-after": flag, done: flag, archived: flag, all: flag, background: flag, "no-open": flag, "no-check": flag, json: flag } });
+  args.argv = argv;
   if (args.values.questions !== undefined && !(["ask", "raise", "chat"].includes(command) || (command === "home" && ["say", "propose", "reply"].includes(args.positionals[0])))) refuse("--questions is for ask, raise, chat or Home questions.");
   if (args.values.to !== undefined) {
     if (!(command === "chat" || (command === "home" && ["say", "reply"].includes(args.positionals[0])))) refuse("--to is for home say, home reply or chat.");
