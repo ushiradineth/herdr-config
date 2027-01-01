@@ -2329,9 +2329,10 @@ const identityAt = (terminal, live) => {
 let detectedCaller;
 function processCaller() {
   if (detectedCaller) return detectedCaller;
+  const until = Date.now() + 14800;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const found = lookupCaller(Date.now() + 3000);
+      const found = lookupCaller(until);
       if (found.name !== "unknown") return detectedCaller = found;
     } catch {}
   }
@@ -2357,14 +2358,27 @@ function lookupCaller(until) {
   const inCore = [...chain].some((pid) => /(?:^|\/)herdr-core$/.test(rows.get(pid).command));
   try {
     const get = (terminal) => JSON.parse(read("hc", ["get", "--json", terminal]));
+    const claimed = process.env.HC_TERMINAL_ID;
+    const details = new Map();
+    if (claimed) {
+      let terminal;
+      try { terminal = get(claimed); } catch {}
+      if (terminal) details.set(claimed, terminal);
+      if (terminal && chain.has(terminal.pid)) {
+        // A matching claim is still local only if hc lists it without a machine prefix.
+        const local = JSON.parse(read("hc", ["ls", "--json"])).terminals.filter((t) => !t.address.includes("/"));
+        if (local.some((t) => t.address === claimed)) {
+          const live = new Map(local.map((t) => [t.address, t.pid ? t : { ...t, ...details.get(t.address) }]));
+          return identityAt(claimed, live);
+        }
+      }
+    }
     // machine/t7 is on another machine: its pid means nothing here.
     const live = new Map(JSON.parse(read("hc", ["ls", "--json"])).terminals.filter((t) => !t.address.includes("/")).map((t) => [t.address, t]));
     for (const [terminal, brief] of live) {
-      live.set(terminal, brief.pid ? brief : { ...brief, ...get(terminal) });
-    }
-    for (const pid of chain) {
-      const terminal = [...live].find(([, t]) => t.pid === pid)?.[0];
-      if (terminal) return identityAt(terminal, live);
+      const t = brief.pid ? brief : details.get(terminal) ?? { ...brief, ...get(terminal) };
+      live.set(terminal, t);
+      if (chain.has(t.pid)) return identityAt(terminal, live);
     }
   } catch (e) {
     if (inCore) throw e;
