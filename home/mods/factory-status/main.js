@@ -110,7 +110,9 @@ export default class FactoryStatus extends View {
   // Home shows the chat or issue named, else what was open there last. Starts Jiyu if needed.
   // `left` is where a close left the person: Home then comes only if they stay there during the start.
   openHome(id = null, left = null) {
-    const jiyu = shared("factory.status")?.jiyu?.terminal;
+    const known = shared("factory.status")?.jiyu?.terminal;
+    const jiyu = terminals().find((t) => t.address === known && t.state === "live")?.address
+      ?? terminals().find((t) => t.state === "live" && terminalChat(t.address)?.chat === "jiyu")?.address;
     if (this.showHome(jiyu, id)) return;
     this.wanted = { id, left }; // the latest asking counts
     if (this.startingJiyu) return;
