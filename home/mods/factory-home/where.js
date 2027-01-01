@@ -37,6 +37,7 @@ export function terminalChat(address) {
 
 /** The conversation actually in front, rather than Home's last remembered one. */
 export function chatInFront() {
+  if (centerShows() === 'project') return find(layout(), 'project-mode')?.active === 'project-chat' ? shared('factory.project')?.chat ?? null : null
   const view = shared('factory.home.view'), pane = panes().find((p) => p.pane === view?.pane)
   return centerShows() === 'work' && pane?.tab === activeTab() && (pane.zoomed || panes().filter((p) => p.tab === pane.tab).length === 1) ? view.id ?? null : null
 }
@@ -140,7 +141,9 @@ export function leave() {
 /** Shows an agent in the center: a sub-agent takes the place of the agent that started it. */
 export function showAgent(address, { terminal = false } = {}) {
   const chat = terminalChat(address)
-  if (!terminal && chat) return run(`factory-status.home/chat/${chat.chat}`)
+  if (chat?.project) return run(`factory-status.${terminal ? 'code' : 'project'}/${chat.chat}`)
+  if (chat && terminal) return run(`factory-status.code/${chat.chat}`)
+  if (chat) return run(`factory-status.home/chat/${chat.chat}`)
   const all = terminals()
   let top = address
   const seen = new Set()
@@ -150,11 +153,6 @@ export function showAgent(address, { terminal = false } = {}) {
   }
   const pane = panes().find((p) => p.terminal === top)
   if (!pane) return run('terminal.peek', { terminal: address })
-  const topStrip = find(layout(), 'work-top'), height = chat && top === address ? 68 : 10
-  if (topStrip && topStrip.size?.px !== height) run('layout.resize', { id: 'work-top', px: height })
-  // Unzoom before focus can carry the zoom to the terminal and put it on show.
-  const zoomed = chat && top === address && panes().find((p) => p.tab === pane.tab && p.zoomed)
-  if (zoomed) run('pane.zoom', { pane: zoomed.pane })
   const space = spaces().find((s) => s.tabs.some((x) => x.id === pane.tab))
   if (space && !space.active) run('space.select', { id: space.id })
   run('tab.select', { id: pane.tab })

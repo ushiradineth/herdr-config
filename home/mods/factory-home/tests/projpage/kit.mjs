@@ -1,0 +1,43 @@
+export const NODE = Symbol("node");
+export function el(type, arg) {
+  const node = { type, arg, id: null, children: [], handlers: {}, styles: [] };
+  const add = (c) => { if (c === null || c === undefined || c === false) throw new Error(`child(${c}) on ${node.type}#${node.id}`); node.children.push(c); };
+  const proxy = new Proxy({}, { get(_t, name) {
+    if (name === NODE) return node;
+    if (name === "then" || typeof name === "symbol") return undefined;
+    return (...args) => {
+      if (name === "child") add(args[0]);
+      else if (name === "children") args[0].forEach(add);
+      else if (name === "when") return args[0] ? args[1](proxy) : proxy;
+      else if (name === "id") node.id = args[0];
+      else if (name.startsWith("on_")) node.handlers[name] = args[0];
+      else node.styles.push([name, args]);
+      return proxy;
+    };
+  } });
+  return proxy;
+}
+export class View {}
+export const div = () => el("div");
+export const image = (p) => el("image", p);
+export const svg = (p) => el("svg", p);
+export const v_flex = () => el("v_flex");
+export const h_flex = () => el("h_flex");
+export const Textarea = { new: (input) => el("textarea", input) };
+export const TextView = { markdown: (id, text) => el("markdown", text).id(id) };
+export const ScrollHandle = { new: () => {
+  const h = { y: 0, offset: () => ({ x: 0, y: h.y }), content_size: () => ({ height: 2000 }), viewport_size: () => ({ height: 500 }), scroll_to_item: () => { h.y = 1500; } };
+  return h;
+} };
+export const TextareaState = { new: ({ placeholder } = {}) => {
+  let value = "";
+  const handlers = {};
+  return {
+    placeholder, handlers, set_auto_grow() {}, set_value(v) { value = v; }, value: () => value, content: () => ({ text: value, tokens: [] }), tokens: () => [],
+    on(name, fn) { handlers[name] = fn; }, focus() { globalThis.W.keyboard = this; }, selected_range: () => ({ start: value.length, end: value.length }), set_selected_range() {}, replace() {}, release() {},
+  };
+} };
+
+export const InputState = TextareaState;
+export const Input = Textarea;
+export const Scrollbar = { vertical: (id) => el("scrollbar", id) };

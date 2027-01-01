@@ -211,7 +211,7 @@ export default class FactorySidebar extends View {
   navPart(t, compact) {
     const onBoard = stack()?.active === "factory", space = shared("factory.status")?.jiyu?.space;
     const homeView = shared("factory.home.view"), lifeChat = homeView?.life && panes().some((p) => p.pane === homeView.pane && spaces().some((s) => s.active && s.tabs.some((t) => t.active && t.id === p.tab)));
-    const jiyu = this.jiyu(), atHome = !onBoard && !lifeChat && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
+    const jiyu = this.jiyu(), atHome = !onBoard && (stack()?.active !== "project" || shared("factory.project")?.chat === "jiyu") && !lifeChat && spaces().some((s) => s.active && s.id === space && (s.tabs ?? []).some((x) => x.active && x.id === this.homeTab()));
     const board = () => { if (!onBoard) run("layout.select", { stack: "main-stack", child: "factory" }); };
     // Questions and stuck agents; the status bar reads them from the factory.
     const status = new Map(terminals().filter((x) => x.state === "live").map((x) => [x.address, x.status]));
@@ -348,6 +348,8 @@ export default class FactorySidebar extends View {
   openProject(space) {
     const lead = this.lead(space);
     if (lead) return showAgent(lead.address);
+    const project = shared("factory.status")?.projects?.[space.id];
+    if (project) return run(`factory-status.project/${project}/manager`);
     run("space.select", { id: space.id });
     showWork();
   }
