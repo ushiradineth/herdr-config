@@ -419,11 +419,11 @@ report('edge case: stopped lead without a source pane still has a project chat a
     }
     if (cmd === '/bin/test') {
       W.calls.push([cmd,args]);
-      return Promise.resolve({code:W.files.has(args[1]) ? 0 : 1,stdout:'',stderr:''});
+      return new Promise(resolve => W.home.cx.timer.after(5, () => resolve({code:W.files.has(args[1]) ? 0 : 1,stdout:'',stderr:''})));
     }
     return exec(cmd,args,opts);
   };
-  for (const card of [false,true]) for (const [from,to] of [[W.conversation,W.home],[W.home,W.conversation]]) {
+  for (const card of [false,true]) for (const [from,to] of [[W.conversation,W.home],[W.home,W.conversation]]) for (const otherCopy of [false,true]) {
     const source = card ? from.cards.get('picture-card').inputs[0] : from.replies.get('shop/manager');
     const target = card ? to.cards.get('picture-card').inputs[0] : to.replies.get('shop/manager');
     await W.turn(() => { source.set_value('shop '); source.changed(from.cx); });
@@ -435,14 +435,21 @@ report('edge case: stopped lead without a source pane still has a project chat a
     assert.ok(!W.files.has(savingPath));
     assert.ok(!W.calls.some(([cmd,args]) => cmd === '/bin/test' && args[1] === savingPath),'lookup waits for the clipboard write');
     assert.ok(!from.previews.has(savingPath)); assert.ok(!to.previews.has(savingPath));
-    await W.turn(() => finish()); await settle(300);
-    assert.equal(source.value(),'shop [Image]'); assert.equal(target.value(),'shop [Image]');
+    await W.turn(() => {
+      const input = otherCopy ? target : source, view = otherCopy ? to : from;
+      input.set_selected_range({start:input.value().length,end:input.value().length}); input.replace(' at the door'); input.changed(view.cx); finish();
+    });
+    await settle(10);
+    const latest = card ? JSON.parse(from.drafts['card/picture-card']).answers.detail.text : from.drafts['shop/manager'];
+    assert.equal(latest,`shop ${savingPath} at the door`,'late lookup must retain typing before the next sync tick');
+    await settle(300);
+    assert.equal(source.value(),'shop [Image] at the door'); assert.equal(target.value(),'shop [Image] at the door');
     for (const input of [source,target]) {
       assert.equal(input.tokens().length,1); assert.equal(input.tokens()[0].token.id,savingPath);
     }
     assert.ok(from.previews.has(savingPath)); assert.ok(to.previews.has(savingPath));
     const saved = card ? JSON.parse(from.drafts['card/picture-card']).answers.detail.text : from.drafts['shop/manager'];
-    assert.equal(saved,`shop ${savingPath}`);
+    assert.equal(saved,`shop ${savingPath} at the door`);
     assert.ok(!saved.includes('[Image]'));
   }
   W.exec = exec;
@@ -459,4 +466,95 @@ report('edge case: stopped lead without a source pane still has a project chat a
   await W.turn(() => palette.go(palette.items().find(x => x.id === 'project-sp-jiyu'))); await settle();
   assert.equal(W.active.space,'sp-jiyu'); assert.equal(W.stack,'work');
   console.log('PASS palette: project names open project chat, ordinary spaces keep existing routing');
+}
+
+// The mounted follow board forgets project-specific state; the Factory page retains its controls.
+{
+  const Board = (await import(`${ROOT}/factory-board/main.js`)).default;
+  const W = await world();
+  const open = async name => { await command(`project/${name}/manager`); await settle(150); };
+  const board = W.board, mounts = W.boardMounts;
+  for (const project of W.data.projects) {
+    project.workspace = `/scratch/${project.project}`;
+    project.tasks = [{id:'ui',title:'UI',status:'working',terminal:`worker-${project.project}`,since:1,after:[],spec:'UI brief'}];
+    project.question = {text:`${project.project} question`};
+    W.terminals.push({address:`worker-${project.project}`,state:'live',status:'working'});
+    W.files.set(`/scratch/${project.project}/ui/.factory-report.md`,`${project.project} report`);
+  }
+  board.reload(board.cx); await settle(150); await open('shop');
+  await W.turn(() => board.pick('ui',board.cx));
+  assert.equal(board.report,'shop report');
+  await W.turn(() => {
+    board.message.set_value('shop only: drop the price table'); board.to='design';
+    board.tab='review'; board.armed='stop-all'; board.archived=true; board.error='shop error'; board.creating=true;
+  });
+  await open('blog');
+  assert.equal(board.message.value(),'');
+  await W.turn(() => board.message.handlers.submit({},board.cx));
+  assert.ok(!W.calls.some(([cmd,args]) => cmd.endsWith('/factory') && args[0] === 'tell'));
+  assert.equal(board.picked,null); assert.equal(board.report,null); assert.equal(board.tab,null);
+  assert.equal(board.armed,null); assert.equal(board.to,'manager'); assert.equal(board.archived,false);
+  assert.equal(board.error,''); assert.equal(board.creating,false);
+  await W.turn(() => board.pick('ui',board.cx)); assert.equal(board.report,'blog report');
+  await open('shop'); assert.equal(board.picked,null); assert.equal(board.report,null); assert.equal(board.message.value(),'');
+  assert.equal(W.board,board); assert.equal(W.boardMounts,mounts); assert.equal(W.boardCloses,0);
+  assert.ok(!byId(W.boardTree,'send')); assert.ok(!byId(W.boardTree,'stop-all'));
+  assert.ok(!byId(W.boardTree,'question-manager'));
+  console.log('PASS follow board: reset on project switch and return, no recipient/report leaks, block stays mounted');
+
+  // A report and a command can complete after switching away and back to the same project/task.
+  const originalRead = W.readFile;
+  let finishReport;
+  W.readFile = path => path === '/scratch/shop/ui/.factory-report.md' ? new Promise(resolve => { finishReport=resolve; }) : W.files.get(path) ?? null;
+  await W.turn(() => board.pick('ui',board.cx)); assert.ok(finishReport);
+  await open('blog'); await open('shop');
+  W.readFile = originalRead;
+  await W.turn(() => board.pick('ui',board.cx)); assert.equal(board.report,'shop report');
+  await W.turn(() => finishReport('old shop report')); await settle(10);
+  assert.equal(board.report,'shop report');
+  const exec = W.exec; let finishCommand, callbacks=0;
+  W.exec = (cmd,args,options) => cmd.endsWith('/factory') && args[0] === 'stop' ? new Promise(resolve => {finishCommand=resolve;}) : exec(cmd,args,options);
+  await W.turn(() => board.act(['stop','ui','--project','shop'],board.cx,() => { callbacks++; board.error='old command'; }));
+  assert.ok(finishCommand); await open('blog'); await open('shop');
+  await W.turn(() => finishCommand({code:0,stdout:'',stderr:''})); await settle(10);
+  assert.equal(callbacks,0); assert.equal(board.error,''); assert.equal(board.busy,false);
+  const completions=[];
+  W.exec = (cmd,args,options) => cmd.endsWith('/factory') && args[0] === 'stop' ? new Promise((resolve,reject) => completions.push({resolve,reject})) : exec(cmd,args,options);
+  await W.turn(() => board.act(['stop','ui','--project','shop'],board.cx));
+  await open('blog');
+  await W.turn(() => board.act(['stop','ui','--project','blog'],board.cx));
+  assert.equal(completions.length,2);
+  await W.turn(() => completions[0].reject(new Error('shop failure'))); await settle(10);
+  assert.equal(board.error,''); assert.equal(board.busy,true);
+  await W.turn(() => completions[1].resolve({code:0,stdout:'',stderr:''})); await settle(10);
+  assert.equal(board.busy,false); await open('shop');
+  W.exec=exec;
+  console.log('PASS follow board: late command/report success and failure cannot alter another project or its pending command');
+
+  // Mounting the board can race with the first project selection.
+  let finishStatus, firstStatus=true;
+  W.exec = (cmd,args,options) => {
+    if (firstStatus && cmd.endsWith('/factory') && args[0] === 'status') {
+      firstStatus=false;
+      return new Promise(resolve => {finishStatus=resolve;});
+    }
+    return exec(cmd,args,options);
+  };
+  const mounting = W.mount(Board,{follow:true});
+  assert.ok(finishStatus); await open('blog');
+  await W.turn(() => finishStatus({code:0,stdout:JSON.stringify(W.data.projects),stderr:''})); await settle(10);
+  assert.equal(mounting.current()?.project,'blog');
+  W.exec=exec;
+  console.log('PASS follow board: initial status lookup survives a project change without waiting for the next refresh');
+
+  const page = W.mount(Board,{page:true}); await settle(150);
+  page.shown='shop';
+  let tree; await W.turn(() => { W.part={page:true}; tree=page.render(page.cx); W.part={}; });
+  assert.ok(byId(tree,'send')); assert.ok(byId(tree,'stop-all'));
+  assert.equal(byId(tree,'question-manager').arg,'shop question');
+  page.to='design'; page.message.set_value('shop only');
+  await W.turn(() => page.sendMessage(page.cx)); await settle(10);
+  assert.ok(W.calls.some(([cmd,args]) => cmd.endsWith('/factory') && JSON.stringify(args) === JSON.stringify(['tell','--project','shop','--manager','design','--','shop only'])));
+  assert.equal(page.message.value(),'');
+  console.log('PASS Factory page: questions, message row, recipient selection and Stop all agents preserved');
 }

@@ -13,7 +13,7 @@ export const panes = () => W().panes();
 export const focused = () => W().focused();
 export const spaces = () => W().spaces();
 export const terminals = () => W().terminals.map((t) => ({ ...t }));
-export const readTextFile = async (path) => W().files.get(path) ?? null;
+export const readTextFile = async (path) => (W().readFile ? W().readFile(path) : W().files.get(path) ?? null);
 export const writeTextFile = async (path, text) => { W().files.set(path, text); };
 export const exec = (cmd, args, options) => W().exec(cmd, args, options);
 export const hc = async () => ({ code: 0, stdout: "{}", stderr: "" });
