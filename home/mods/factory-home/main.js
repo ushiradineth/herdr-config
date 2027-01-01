@@ -20,6 +20,9 @@ const LEAD = "manager";
 const ARRIVE = { duration: 260, easing: "ease-out" }, HOLD = 300, OVERDUE = 200;
 const GAP = 3; // between a conversation's rows
 const DOTS = 6 + 34 + GAP; // the room the typing dots' row takes
+// Another chat fades in. NONE draws a change at once on an element that otherwise moves.
+const FADE = { duration: 150, easing: "ease-out" }, NONE = { duration: 1 };
+const ROW = 31, STEP = ROW + 4; // a menu's row, and from one row's top to the next
 // A card is rewritten with a new time when it is raised again; it is still the same card.
 const keyOf = (m) => (m.card ? `card/${m.card}` : `${m.pending ? "pending" : m.event ?? m.by}/${m.at}`);
 const agentOf = (task) => (task.status === "review" ? task.reviewer : task.status === "working" ? task.terminal : null);
@@ -136,6 +139,8 @@ export default class FactoryHome extends View {
     this.newest = 0; // the bottom anchor's index in the last layout
     this.threadReady = false;
     this.threadGeneration = 0;
+    this.soft = false; // the chat or empty page now opening fades in
+    this.menus = new Map(); // Contacts and Issues as last drawn, while Home is on screen
     this.followEnd = true;
     this.threadPosition = null;
     this.replies = new Map(); // one text box per conversation
@@ -166,6 +171,7 @@ export default class FactoryHome extends View {
       this.syncLife(cx);
       this.syncThread(cx);
       this.watchArrivals(cx);
+      this.settleMotion(cx);
       this.syncView();
     });
     cx.spawn(async (cx) => {
@@ -242,8 +248,10 @@ export default class FactoryHome extends View {
         this.markRead();
         this.prepareAnswers(cx);
         this.prepareCards(cx);
-        if (first || previous !== this.open) this.beginThread(cx);
-        else this.keepBottom(cx);
+        if (first || previous !== this.open) {
+          this.soft = !first && this.onScreen();
+          this.beginThread(cx);
+        } else this.keepBottom(cx);
         this.preview(cx);
         this.keepDrafts();
         this.loadError = "";
@@ -364,6 +372,69 @@ export default class FactoryHome extends View {
       else if (!dots.closing) Object.assign(dots, { open: false, closing: true, until: now + HOLD });
     }
     return seen.arrived;
+  }
+
+  // A menu's rows, each placed by its own top: one that changes its place glides there, one that comes opens, one that
+  // goes is kept while it closes, and folding closes the box over them. Each row is [id, (live) => element].
+  menu(name, rows, { above = 0, below = 0, max = Infinity } = {}) {
+    const onScreen = this.onScreen(), folded = this.folded(name), builds = new Map(rows), ids = [...builds.keys()];
+    const menu = (onScreen && this.menus.get(name)) || { ids, builds, still: true, coming: new Map(), going: new Map(), fold: 0 };
+    if (ids.join("\n") !== menu.ids.join("\n")) this.changed(menu, ids, builds);
+    Object.assign(menu, { ids, builds });
+    if (folded && !menu.fold) { menu.coming.clear(); menu.going.clear(); }
+    if (onScreen) this.menus.set(name, menu); else this.menus.delete(name);
+    const motion = menu.still ? NONE : ARRIVE, full = ids.length ? ids.length * STEP - (STEP - ROW) : 0;
+    const place = (row, top, height, policy) => row.absolute().top(top).left(0).h(height).opacity(height ? 1 : 0)
+      .transition("top", policy).transition("height", policy).transition("opacity", policy);
+    const drawn = folded && !menu.fold ? [] : [
+      ...[...menu.going.values()].map((gone) => place(gone.build(false), gone.top, 0, ARRIVE)),
+      ...ids.map((id, i) => {
+        const row = builds.get(id)(true), coming = menu.coming.get(id), waiting = coming && !coming.open && !coming.there;
+        // Opens once it is laid out closed.
+        if (waiting) row.on_size_change((_size, cx) => { coming.open = true; cx.notify(); });
+        return place(row, i * STEP, waiting ? 0 : ROW, coming?.there ? NONE : motion);
+      }),
+    ];
+    return v_flex().id(`home-${name}-box`).mx(-8).min_h(0).overflow_hidden()
+      .h(folded ? 0 : above + Math.min(full, max) + below).transition("height", motion)
+      .child(div().h(above).flex_none())
+      .child(v_flex().id(`home-${name}-scroll`).flex_1().min_h(0).overflow_y_scroll()
+        .child(div().id(`home-${name}`).relative().w_full().flex_none().h(full).transition("height", motion).children(drawn)))
+      .child(div().h(below).flex_none());
+  }
+
+  // What came, went and changed order since the menu was last drawn. Many at once are simply drawn.
+  changed(menu, ids, builds) {
+    const now = Date.now(), before = new Map(menu.ids.map((id, i) => [id, i]));
+    const came = ids.filter((id) => !before.has(id)), gone = menu.ids.filter((id) => !builds.has(id));
+    const order = []; // of those that stayed, the longest run still in order
+    for (const id of ids) {
+      if (!before.has(id)) continue;
+      const i = before.get(id), at = order.findIndex((x) => x > i);
+      if (at < 0) order.push(i); else order[at] = i;
+    }
+    menu.still = came.length + gone.length + (ids.length - came.length - order.length) > 5;
+    for (const [id, coming] of menu.coming) if (!builds.has(id) || coming.there) menu.coming.delete(id);
+    for (const id of came) if (!menu.going.delete(id)) menu.coming.set(id, { open: false, there: false, until: now + OVERDUE });
+    for (const id of gone) menu.going.set(id, { build: menu.builds.get(id), top: before.get(id) * STEP, until: now + HOLD });
+    if (menu.still) { menu.coming.clear(); menu.going.clear(); }
+  }
+
+  // Ends what has had its time: rows that closed or were never measured, a fold, a question card's change.
+  settleMotion(cx) {
+    const now = Date.now();
+    let draw = false;
+    for (const c of this.cards.values()) if (c.motion && now >= c.motion.until) { c.motion = null; draw = true; }
+    if (this.menus.size && !this.onScreen()) {
+      draw ||= [...this.menus.values()].some((m) => m.going.size || m.fold || [...m.coming.values()].some((x) => !x.open && !x.there));
+      this.menus.clear();
+    }
+    for (const menu of this.menus.values()) {
+      for (const coming of menu.coming.values()) if (!coming.open && !coming.there && now >= coming.until) { coming.there = true; draw = true; }
+      for (const [id, gone] of menu.going) if (now >= gone.until) { menu.going.delete(id); draw = true; }
+      if (menu.fold && now >= menu.fold) { menu.fold = 0; draw = true; }
+    }
+    if (draw) cx.notify();
   }
 
   // A row's box. The end of the chat stays in view as it changes size.
@@ -735,6 +806,7 @@ export default class FactoryHome extends View {
           input.set_value(c.answers[q.id]?.text ?? "");
           input.changed = (cx) => {
             if (this.cardClosed(c)) return;
+            if (c.inputs[c.index] === input) c.motion = null; // nothing moves around a box in use
             c.answers[q.id] = { ...c.answers[q.id], text: sentText(input.content()) };
             this.keepCard(c, cx);
           };
@@ -781,6 +853,7 @@ export default class FactoryHome extends View {
 
   moveCard(c, index, cx) {
     if (this.cardClosed(c) || c.sending) return;
+    if (index !== c.index && c.height) c.motion = { from: c.height, shown: false, until: Date.now() + OVERDUE };
     c.index = index;
     this.keepCard(c, cx);
     c.inputs[index]?.focus();
@@ -840,13 +913,21 @@ export default class FactoryHome extends View {
       const a = answers[q.id], text = `${q.question} — ${this.cardAnswer(q, a && { ...a, text: asSent(a.text) })}`;
       return text.match(PASTED) ? this.withPictures(t, `${id}-summary-${i}`, text) : text;
     };
-    const body = v_flex().w_full().min_w(0).gap(8);
+    const body = v_flex().id(`${id}-content`).w_full().min_w(0).gap(8);
     if (folded) return body.children(qs.map((q, i) => short(q, i, false)))
       .when(Boolean(m.closedAt && !m.answeredAt), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Answered in the chat")));
-    if (review) return body.children(qs.map((q, i) => short(q, i, true)))
-      .child(h_flex().w_full().justify_end().child(this.button(t, `${id}-send`, "Send", (cx) => this.sendCard(c, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap()));
+    // What the next question brings in: it fades in from a little to the right. The box and the buttons do not move.
+    const motion = c.motion, next = v_flex().id(`${id}-ask-${c.index}`).w_full().min_w(0).gap(8);
+    if (motion) next.relative().left(motion.shown ? 0 : 8).opacity(motion.shown ? 1 : 0).transition("left", ARRIVE).transition("opacity", ARRIVE)
+      .on_size_change((_size, cx) => {
+        if (motion.shown) return;
+        Object.assign(motion, { shown: true, until: Date.now() + HOLD });
+        cx.notify();
+      });
+    if (review) return this.resizing(c, id, body.child(next.children(qs.map((q, i) => short(q, i, true))))
+      .child(h_flex().w_full().justify_end().child(this.button(t, `${id}-send`, "Send", (cx) => this.sendCard(c, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap())));
     const q = qs[c.index], a = c.answers[q.id] ?? {}, has = Boolean(a.picks?.length || a.text?.trim());
-    return body
+    next
       .when(c.index === 0 && Boolean(m.introduction), (el) => el.child(TextView.markdown(`${id}-intro`, lines(m.introduction)).raw_html(false).selectable(true)))
       .child(div().w_full().whitespace_normal().child(q.question))
       .children((q.options ?? []).map((o) => {
@@ -857,12 +938,30 @@ export default class FactoryHome extends View {
             .child(div().flex_none().size(14).when(Boolean(picked), (el) => el.child(svg("mods/factory-home/accept.svg").size(14).flex_none()))))
           .when(Boolean(o.then), (el) => el.child(div().w_full().whitespace_normal().text_size(11.5).text_color(t.dim).child(o.then)))
           .when(Boolean(o.suggested), (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Suggested")));
-      }))
+      }));
+    return this.resizing(c, id, body.child(next)
       .child(this.textarea(t, c.inputs[c.index]).w_full())
       .child(h_flex().w_full().gap(8).items_center()
         .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(qs.length > 1 ? `${c.index + 1} of ${qs.length}` : ""))
         .when(c.index > 0, (el) => el.child(this.button(t, `${id}-back`, "Back", (cx) => this.moveCard(c, c.index - 1, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap()))
-        .child(this.button(t, `${id}-next`, qs.length === 1 ? "Send" : has ? "Next" : "Skip", (cx) => this.advanceCard(c, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap()));
+        .child(this.button(t, `${id}-next`, qs.length === 1 ? "Send" : has ? "Next" : "Skip", (cx) => this.advanceCard(c, cx), { off: c.sending ? "Sending" : "" }).whitespace_nowrap())));
+  }
+
+  // A card's box. While it changes question it goes from the old height to the new one, then holds none again.
+  resizing(c, id, content) {
+    const motion = c.motion, box = v_flex().id(`${id}-box`).w_full().min_w(0);
+    content.on_size_change((size, cx) => {
+      const height = size.height / (settings().zoom || 1); // window px to the px h() takes
+      if (height === c.height) return;
+      c.height = height;
+      if (c.motion) cx.notify();
+    });
+    if (motion) {
+      box.relative().overflow_hidden().h(motion.shown ? c.height : motion.from).transition("height", ARRIVE)
+        .on_size_change((_size, cx) => this.keepBottom(cx));
+      content.absolute().top(0).left(0);
+    }
+    return box.child(content);
   }
 
   // The chat with a manager, in the shape of an issue. Its last word from the manager is new until the person opens it.
@@ -1061,7 +1160,12 @@ export default class FactoryHome extends View {
     return h_flex().id(`home-section-${id}`).w_full().h(18).flex_none().gap(4).items_center()
       .text_size(11.5).font_medium().text_color(t.dim).cursor_pointer()
       .hover((s) => s.text_color(t.foreground)).tooltip(folded ? "Unfold" : "Fold")
-      .on_click((_e, cx) => { this.fold(id); cx.notify(); })
+      .on_click((_e, cx) => {
+        const menu = this.menus.get(id);
+        if (menu) Object.assign(menu, { still: false, fold: Date.now() + HOLD });
+        this.fold(id);
+        cx.notify();
+      })
       .child(div().flex_none().child(title))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(10).flex_none())
       .child(div().flex_1())
@@ -1070,9 +1174,9 @@ export default class FactoryHome extends View {
 
   // The list keeps to the bottom of the page and inside it.
   issues(t) {
-    const list = this.issueRows(t);
-    return v_flex().w_full().min_h(0).gap(10)
-      .when(!this.folded("issues"), (el) => el.child(v_flex().id("home-issues").mx(-8).min_h(0).overflow_y_scroll().gap(4).children(list.map(([x, standing]) => this.head(t, x, standing)))))
+    const rows = this.issueRows(t).map(([x, standing]) => [x.id, (live) => this.head(t, x, standing, live)]);
+    return v_flex().w_full().min_h(0)
+      .child(this.menu("issues", rows, { below: 10 }))
       .child(this.writing(t, this.newIssue, "new"));
   }
 
@@ -1120,6 +1224,7 @@ export default class FactoryHome extends View {
       if (target.chat === this.open && this.hasCenter()) this.keepBottom(cx);
       else {
         this.hoveredMessage = null;
+        this.soft = target.chat !== this.open && Boolean(this.page && this.projects) && this.onScreen();
         this.open = target.chat;
         this.beginThread(cx);
       }
@@ -1229,11 +1334,12 @@ export default class FactoryHome extends View {
   }
 
   // An issue's line. A click opens its conversation, or closes it.
-  head(t, x, [label, color]) {
+  head(t, x, [label, color], live) {
     const before = ["jiyu", "review"].includes(x.status), open = x.id === this.open && this.hasCenter();
-    return h_flex().id(`home-issue-${x.id}`).w_full().flex_none().min_h(28).px(8).py(5).gap(9).items_center().rounded(7).text_size(12.8).cursor_pointer()
-      .when(open, (el) => el.bg(t.selected)).hover((s) => s.bg(open ? t.selected : t.hover))
-      .on_click((_e, cx) => this.show(open ? null : x.id, cx))
+    // Opaque, and one click is one row's: rows pass over each other as they glide.
+    return h_flex().id(`home-issue-${x.id}`).w_full().px(8).gap(9).items_center().overflow_hidden().rounded(7).text_size(12.8).cursor_pointer()
+      .bg(open ? t.selected : t.background).hover((s) => s.bg(open ? t.selected : t.hover))
+      .when(live, (el) => el.on_click((_e, cx) => { cx.stop_propagation(); this.show(open ? null : x.id, cx); }))
       .child(this.status(t, `home-status-${x.id}`, label, color))
       .child(div().flex_1().min_w(0).truncate().text_color(x.status === "complete" ? t.muted : t.foreground).child(x.title ?? titleOf(x.text)))
       .when(Boolean(x.urgent) && x.status !== "complete", (el) => el.child(svg("mods/factory-home/urgent.svg").size(12).flex_none().text_color(t.accent)))
@@ -1314,6 +1420,7 @@ export default class FactoryHome extends View {
     const measured = (_size, cx) => this.threadLayout(x.id, generation, rows.length, cx);
     const rows = this.conversationRows(t, x, measured, boxes);
     return v_flex().id(`home-thread-${x.id}`).w_full().min_h(0).gap(GAP).opacity(this.threadReady ? 1 : 0).overflow_y_scroll().track_scroll(this.thread)
+      .transition("opacity", this.soft && this.threadReady ? FADE : NONE)
       .on_size_change(measured).on_scroll_wheel((_e, cx) => this.scrollThread(cx))
       // An opening box is never put in the tail's: its path must not change as rows follow it or go.
       .children(rows.map((row, i) => i === rows.length - 1 && !boxes.has(row)
@@ -1418,20 +1525,20 @@ export default class FactoryHome extends View {
     const managers = this.projects.flatMap((p) => managersOf(p).filter((m) => live.has(m.terminal)).map((m) => this.chatWith(`${p.project}/${m.id}`)));
     const contacts = [this.chatWith("jiyu"), ...managers];
     const needs = contacts.some((x) => x.fresh || x.asks) ? t.accent : null;
-    const rows = contacts.map((x) => {
+    const rows = contacts.map((x) => [x.id, (live) => {
       const open = x.id === this.open && this.hasCenter();
-      return h_flex().id(`home-contact-${x.id}`).w_full().flex_none().min_h(28).px(8).py(5).gap(9).items_center().rounded(7).text_size(12.8).cursor_pointer()
-        .when(open, (el) => el.bg(t.selected)).hover((s) => s.bg(open ? t.selected : t.hover))
-        .on_click((_e, cx) => this.show(x.id, cx))
+      return h_flex().id(`home-contact-${x.id}`).w_full().px(8).gap(9).items_center().overflow_hidden().rounded(7).text_size(12.8).cursor_pointer()
+        .bg(open ? t.selected : t.background).hover((s) => s.bg(open ? t.selected : t.hover))
+        .when(live, (el) => el.on_click((_e, cx) => { cx.stop_propagation(); this.show(x.id, cx); }))
         .child(x.project ? this.mark(t, x.project) : this.face(t, 16))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(x.project ? x.manager.title : x.name))
         .when(Boolean(x.fresh || x.asks), (el) => el.child(this.dot(t, t.accent)))
         .when(Boolean(x.project), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(x.project.project)));
-    });
+    }]);
     // Many managers scroll here rather than push the issues off the page.
-    return v_flex().w_full().flex_none().px(18).pt(6).pb(8).gap(8)
+    return v_flex().w_full().flex_none().px(18).pt(6).pb(8)
       .child(this.sectionHeading(t, "Contacts", "contacts", needs))
-      .when(!this.folded("contacts"), (el) => el.child(v_flex().id("home-contacts").mx(-8).max_h(280).overflow_y_scroll().gap(4).children(rows)));
+      .child(this.menu("contacts", rows, { above: 8, max: 280 }).flex_none());
   }
 
   // The center while nothing is open.
@@ -1439,6 +1546,20 @@ export default class FactoryHome extends View {
     return v_flex().id("home-nothing").flex_1().min_w(0).h_full().items_center().justify_center().gap(8)
       .child(svg("mods/factory-sidebar/house.svg").size(24).flex_none().text_color(t.dim))
       .child(div().text_size(12.8).text_color(t.dim).child("Pick a contact or an issue."));
+  }
+
+  // The empty page as it opens: like a chat, it fades in once it is laid out.
+  arrivingNothing(t) {
+    const hidden = this.soft && !this.threadReady;
+    return v_flex().id("home-nothing-fade").flex_1().min_w(0).h_full().opacity(hidden ? 0 : 1)
+      .transition("opacity", this.soft && !hidden ? FADE : NONE)
+      .on_size_change((_size, cx) => {
+        if (this.open !== null || this.threadReady) return;
+        this.threadOpening = null;
+        this.threadReady = true;
+        cx.notify();
+      })
+      .child(this.nothing(t));
   }
 
   // What the managers say: everything new since "Caught up", else their latest.
@@ -1542,13 +1663,15 @@ export default class FactoryHome extends View {
       }
     }
     root.child(div().id("factory-home-scroll").flex_1().min_h(150).overflow_y_scrollbar().child(body)).when(Boolean(issues), (el) => el.child(this.contacts(t, live)).child(issues));
+    // Menus that are not drawn are simply there when they are again.
+    if (!issues || this.previews.has(this.full)) this.menus.clear();
     if (this.previews.has(this.full)) {
       return h_flex().id("home-full").size_full().p(24).items_center().justify_center().bg(t.background).cursor_pointer()
         .tooltip("Close").on_click((_e, cx) => { this.full = null; cx.notify(); }).child(this.picture(t, this.full, open || empty ? 1500 : 420, 860));
     }
     const content = h_flex().size_full().min_h(0).items_start().bg(t.background).text_color(t.foreground)
       .when(Boolean(open), (el) => el.child(this.chat(t, open)))
-      .when(empty, (el) => el.child(this.nothing(t)))
+      .when(empty, (el) => el.child(this.arrivingNothing(t)))
       .child(open || empty ? root.w_2_5().flex_none().border_l_1().border_color(t.border) : root.flex_1().min_w(0));
     return open && (open.manager || open.id === "jiyu")
       ? v_flex().size_full().min_h(0).bg(t.background)
