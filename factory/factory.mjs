@@ -1815,7 +1815,10 @@ function sendNews(terminal, person = true) {
 // One process carries everything that waits, for Jiyu and for every manager.
 function deliver(now) {
   const lock = `${STATE}-deliver.lock`, up = jiyuTerminal();
-  if (now && up) sendNews(up, RESTING.has(wordOf(liveTerminals().get(up))));
+  if (now && up) {
+    const terminal = terminalDetails(up, liveTerminals().get(up)), word = wordOf(terminal);
+    if (readyForMail(terminal) || word) sendNews(up, readyForMail(terminal));
+  }
   let pid = 0;
   try { pid = Number(fs.readFileSync(lock, "utf8")); } catch {}
   // One waits already, for all news. By name: after a crash the number may belong to another program.
@@ -1847,7 +1850,7 @@ export function carry(clocks = new Map()) {
   if (fs.existsSync(RING)) {
     fs.rmSync(RING, { force: true });
     const terminal = hasMail() ? jiyuTerminal() : null;
-    if (terminal && RESTING.has(wordOf(liveTerminals().get(terminal)))) sendNews(terminal);
+    if (terminal && readyForMail(terminalDetails(terminal, liveTerminals().get(terminal)))) sendNews(terminal);
     if (hasMail()) {
       ring();
       waits ||= Boolean(jiyuTerminal()); // else: told when Jiyu starts
@@ -1940,7 +1943,28 @@ function claimMail(project, id) {
 const sentFile = (project, id) => `${STATE}-sent-${project}.${id}`;
 const wasSent = (project, id, message) => { try { return fs.readFileSync(sentFile(project, id), "utf8") === message.id; } catch { return false; } };
 // Herdr counts a turn each time an agent leaves working: idle before the first, it has yet to work on its start prompt.
-const starting = (terminal) => !wordOf(terminal) || (wordOf(terminal) === "idle" && !terminal.turn);
+const foreground = (terminal) => terminal?.foreground?.argv ?? [];
+const foregroundFactory = (terminal) => {
+  const argv = foreground(terminal);
+  return path.basename(argv[0] ?? "") === "node" && /(?:^|\/)factory(?:\.mjs)?$/.test(argv[1] ?? "") && ["manager", "jiyu"].includes(argv[2]);
+};
+const starting = (terminal) => {
+  if (wordOf(terminal)) return wordOf(terminal) === "idle" && !terminal.turn;
+  const argv = foreground(terminal), command = path.basename(argv[0] ?? "");
+  const runningAgent = ["claude", "codex", "opencode", "pi"].includes(command) ||
+    (foregroundFactory(terminal) && (argv[2] === "manager" || argv[3] === "run"));
+  const age = Date.now() - Number(terminal.created_ms);
+  return !(runningAgent && Number.isFinite(age) && age >= 120_000);
+};
+function terminalDetails(id, terminal) {
+  if (!terminal || wordOf(terminal)) return terminal;
+  try {
+    const details = exec("hc", ["get", "--json", id], { timeout: 1000 });
+    if (details.code === 0) return { ...terminal, ...JSON.parse(details.out) };
+  } catch {}
+  return terminal;
+}
+const readyForMail = (terminal) => RESTING.has(wordOf(terminal)) || (!wordOf(terminal) && !starting(terminal));
 // Types a manager's oldest message. It leaves the state only once hc took it.
 function sendMail(project, id, live) {
   const stored = () => managerRef(load(project), id);
@@ -1951,7 +1975,7 @@ function sendMail(project, id, live) {
     const manager = stored(), message = manager.mail?.[0]; // read again: another may have just typed it
     if (!message) return "none";
     if (!wasSent(project, id, message)) {
-      const terminal = live.get(manager.terminal);
+      const terminal = terminalDetails(manager.terminal, live.get(manager.terminal));
       if (!terminal) return "gone";
       if (starting(terminal) || wordOf(terminal) === "blocked") return "waits";
       if (!typeInto(manager.terminal, typed(message))) return "waits";
@@ -2394,15 +2418,22 @@ commands.report = ({ values, positionals: [kind, ...words] }) => {
   say(`Reported.${shared ? ` Your part is finished; Jiyu completes issue ${issueId}.` : ""}${kind === "blocker" ? ` If you need an answer to go on, also run: ${SELF} ask` : ""}`);
 };
 
-const hasAgent = (t) => ["claude-code", "claude", "codex", "pi", "opencode", "opencode2"].includes(t?.status?.app ?? t?.agent ?? path.basename(t?.argv?.[0] ?? ""));
+const hasAgent = (t) => t?.agentProgram || ["claude-code", "claude", "codex", "pi", "opencode", "opencode2"].includes(t?.status?.app ?? t?.agent ?? path.basename(t?.argv?.[0] ?? "")) ||
+  foregroundFactory(t);
 function identities(live = liveTerminals()) {
   const all = [{ name: "person", role: "owner", above: null, project: null, model: null, terminal: null, state: "working" }];
   const add = (name, role, above, project, model, terminal, cut = null) => {
     let t = live.get(terminal);
+    if (t && !wordOf(t)) {
+      try {
+        const details = exec("hc", ["get", "--json", terminal], { timeout: 1000 });
+        if (details.code === 0) t = { ...t, ...JSON.parse(details.out) };
+      } catch {}
+    }
     if (t && !hasAgent(t)) [t, terminal] = []; // its agent has left: only a shell is there
     const word = wordOf(t);
     all.push({ name, role, above, project, model: model ?? null, terminal: terminal ?? null,
-      state: !t || t.state !== "live" ? "not running" : cut ? "cut off" : word === "blocked" ? "blocked" : RESTING.has(word) ? "resting" : "working" });
+      state: !t || (t.state !== "live" && !(!word && hasAgent(t))) ? "not running" : cut ? "cut off" : word === "blocked" ? "blocked" : RESTING.has(word) ? "resting" : "working" });
   };
   add("jiyu", "assistant", "person", null, config.jiyu.model, loadJiyu()?.terminal);
   for (const s of projects().map(load)) {
@@ -2444,9 +2475,10 @@ const identityAt = (terminal, live) => {
 let detectedCaller;
 function processCaller() {
   if (detectedCaller) return detectedCaller;
+  const until = Date.now() + 14800;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const found = lookupCaller(Date.now() + 3000);
+      const found = lookupCaller(until);
       if (found.name !== "unknown") return detectedCaller = found;
     } catch {}
   }
@@ -2456,7 +2488,7 @@ function lookupCaller(until) {
   const read = (cmd, args) => {
     const remaining = until - Date.now();
     if (remaining <= 0) throw new Error("caller lookup timed out");
-    const r = exec(cmd, args, { timeout: remaining, killSignal: "SIGKILL" });
+    const r = exec(cmd, args, { timeout: Math.min(5000, remaining), killSignal: "SIGKILL" });
     if (r.code !== 0) throw new Error("caller lookup unavailable");
     return r.out;
   };
@@ -2470,22 +2502,52 @@ function lookupCaller(until) {
   const chain = new Set();
   for (let pid = process.pid; rows.has(pid) && !chain.has(pid); pid = rows.get(pid).parent) chain.add(pid);
   const inCore = [...chain].some((pid) => /(?:^|\/)herdr-core$/.test(rows.get(pid).command));
+  const agentBetween = (terminalPid) => {
+    for (let pid = process.pid; rows.has(pid); pid = rows.get(pid).parent) {
+      if (["claude", "codex", "opencode", "pi"].includes(path.basename(rows.get(pid).command))) return true;
+      if (pid === terminalPid) return false;
+    }
+    return false;
+  };
+  const agentInChain = [...chain].some((pid) => ["claude", "codex", "opencode", "pi"].includes(path.basename(rows.get(pid).command)));
   try {
     const get = (terminal) => JSON.parse(read("hc", ["get", "--json", terminal]));
+    const claimed = process.env.HC_TERMINAL_ID;
+    const details = new Map();
+    if (claimed) {
+      let terminal;
+      try { terminal = get(claimed); } catch {}
+      if (terminal) details.set(claimed, terminal);
+      if (terminal && chain.has(terminal.pid)) {
+        // A matching claim is still local only if hc lists it without a machine prefix.
+        const local = JSON.parse(read("hc", ["ls", "--json"])).terminals.filter((t) => !t.address.includes("/"));
+        if (local.some((t) => t.address === claimed)) {
+          const live = new Map(local.map((t) => [t.address, t.pid ? t : { ...t, ...details.get(t.address) }]));
+          if (agentBetween(terminal.pid)) live.set(claimed, { ...live.get(claimed), agentProgram: true });
+          return identityAt(claimed, live);
+        }
+      }
+    }
     // machine/t7 is on another machine: its pid means nothing here.
     const live = new Map(JSON.parse(read("hc", ["ls", "--json"])).terminals.filter((t) => !t.address.includes("/")).map((t) => [t.address, t]));
+    const matches = new Map();
     for (const [terminal, brief] of live) {
-      live.set(terminal, brief.pid ? brief : { ...brief, ...get(terminal) });
+      const t = brief.pid ? brief : details.get(terminal) ?? { ...brief, ...get(terminal) };
+      live.set(terminal, t);
+      if (chain.has(t.pid)) matches.set(t.pid, terminal);
     }
     for (const pid of chain) {
-      const terminal = [...live].find(([, t]) => t.pid === pid)?.[0];
-      if (terminal) return identityAt(terminal, live);
+      const terminal = matches.get(pid);
+      if (terminal) {
+        if (agentBetween(pid)) live.set(terminal, { ...live.get(terminal), agentProgram: true });
+        return identityAt(terminal, live);
+      }
     }
   } catch (e) {
     if (inCore) throw e;
   }
   // An app above herdr-core cannot turn an unrecognised terminal into the person.
-  if (!inCore && [...chain].some((pid) => /\.app\/Contents\/MacOS\//.test(rows.get(pid).command))) return { name: "person" };
+  if (!inCore && !agentInChain && [...chain].some((pid) => /\.app\/Contents\/MacOS\//.test(rows.get(pid).command))) return { name: "person" };
   return { name: "unknown" };
 }
 
